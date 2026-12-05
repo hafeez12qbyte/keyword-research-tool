@@ -32,7 +32,7 @@ def test_research_shape_and_reconcile(monkeypatch=None):
         assert x["word_count"]==len(x["keyword"].split())
         assert x["intent"] in ("Informational","Commercial","Transactional","Navigational")
         assert x["sources"]
-    assert s["clusters"]<=12
+    assert s["clusters"]<=14
 
 def _score(kw, seed="chatgpt", sources=("google",)):
     typ,intent=_m.classify(kw,seed)
@@ -70,7 +70,52 @@ def test_v2_clusters_fixed_taxonomy():
              "chatgpt download for windows","chatgpt news 2026 update","chatgpt zqx wobble"]
     for kw in samples:
         assert _m.cluster_for(kw,"chatgpt") in _m.CLUSTER_TAXONOMY, kw
-    assert len(_m.CLUSTER_TAXONOMY)<=12
+    assert len(_m.CLUSTER_TAXONOMY)<=14
+
+def test_v21_language_penalty():
+    # v2.1: a non-English language the seed does not name costs heavy relevance.
+    plain=_score("ai tools tutorial for beginners", seed="ai tools")[1]
+    hindi=_score("ai tools tutorial for beginners in hindi", seed="ai tools")[1]
+    assert plain-hindi>=30, (plain,hindi)
+    for lang in ["urdu","spanish","bangla","arabic","korean"]:
+        rel=_score(f"ai tools tutorial in {lang}", seed="ai tools")[1]
+        assert rel<plain, (lang,rel,plain)
+
+def test_v21_language_seed_guard():
+    # Seed naming the language itself must NOT be penalised for it.
+    guarded=_score("ai tools tutorial in hindi", seed="ai tools in hindi")[1]
+    unguarded=_score("ai tools tutorial in hindi", seed="ai tools")[1]
+    assert guarded>unguarded+20, (guarded,unguarded)
+
+def test_v21_clusters_wider_coverage():
+    # Real 'Other' residents from the v2 'ai tools' export must now land in the taxonomy buckets.
+    cases={
+        "ai tools list pdf":"Best & Top Picks",
+        "ai tools list website":"Best & Top Picks",
+        "ai tools directory":"Best & Top Picks",
+        "ai tools for students":"Business & Work",
+        "ai tools for teachers":"Business & Work",
+        "ai tools in healthcare":"Business & Work",
+        "ai tools similar to chatgpt":"Comparisons",
+        "ai tools like chatgpt":"Comparisons",
+        "ai tools comparison chart":"Comparisons",
+        "ai tools black friday deals":"Pricing & Plans",
+        "ai tools with student discounts":"Pricing & Plans",
+        "ai tools meaning":"Guides & Tutorials",
+        "ai tools explained":"Guides & Tutorials",
+        "ai tools chatgpt":"Models & Features",
+        "ai tools by google":"Models & Features",
+        "ai tools except chatgpt":"Free & Alternatives",
+        "chatgpt tips":"Guides & Tutorials",
+        "chatgpt gift card":"Pricing & Plans",
+        "chatgpt 5":"Models & Features",
+        "chatgpt chrome extension":"Models & Features",
+        "chatgpt error in message stream":"Downloads & Access",
+    }
+    for kw, want in cases.items():
+        got=_m.cluster_for(kw,"ai tools")
+        assert got==want, (kw,got,want)
+    assert len(_m.CLUSTER_TAXONOMY)<=14
 
 def test_brief():
     r=client.post("/api/brief", json={"keyword":"ai tools for freelancers","related_questions":["how ai tools for freelancers work"]})

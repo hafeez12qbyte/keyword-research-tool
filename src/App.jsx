@@ -56,8 +56,8 @@ export default function App() {
   function toggleSave(kw) { setSaved(s => s.includes(kw) ? s.filter(x => x !== kw) : [...s, kw]) }
 
   function exportCsv() {
-    const head = 'keyword,sources,type,intent,word_count,difficulty,opportunity_score,cluster\n'
-    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.cluster].map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\n')
+    const head = 'keyword,sources,type,intent,word_count,difficulty,opportunity_score,relevance_score,cluster\n'
+    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster].map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\n')
     const a = document.createElement('a')
     a.href = URL.createObjectURL(new Blob([head + body], { type: 'text/csv' }))
     a.download = 'keywords.csv'; a.click(); URL.revokeObjectURL(a.href)
@@ -85,13 +85,14 @@ export default function App() {
       <thead><tr>
         <th onClick={() => toggleSort('keyword')}>Keyword ↕</th><th>Source</th><th>Type</th><th>Intent</th>
         <th onClick={() => toggleSort('difficulty')}>Difficulty (est.) ↕</th>
-        <th onClick={() => toggleSort('opportunity_score')}>Opportunity ↕</th><th>Cluster</th><th></th>
+        <th onClick={() => toggleSort('opportunity_score')}>Opportunity ↕</th>
+        <th onClick={() => toggleSort('relevance_score')}>Relevance ↕</th><th>Cluster</th><th></th>
       </tr></thead>
       <tbody>{list.map(r => (
         <tr key={r.keyword}>
           <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button></td>
           <td>{r.sources.join(', ')}</td><td>{r.type}</td><td>{r.intent}</td>
-          <td>{r.difficulty}</td><td><span className="badge">{r.opportunity_score}</span></td><td>{r.cluster}</td>
+          <td>{r.difficulty}</td><td><span className="badge">{r.opportunity_score}</span></td><td>{r.relevance_score}</td><td>{r.cluster}</td>
           <td><button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button></td>
         </tr>))}
       </tbody></table></div>

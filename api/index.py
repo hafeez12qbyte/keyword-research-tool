@@ -6,9 +6,9 @@ Sources tested live 2026-12-06 from build VM:
 Trend/Google Trends: omitted — no reliable lightweight $0 endpoint responded quickly; Opportunity Score uses documented heuristics only.
 Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing relevance and broken clusters:
  Difficulty 0-100 (varies per keyword, never one value per type): base by word count (1:88,2:74,3:60,4:48,5:38,6:31,7:26,8+:22), minus specificity (each content word beyond 2: -2, cap -6), plus competition signals: +4 per extra source (cap +8), commercial modifier +10/+6/+3 by length, year term +4, transactional +5, navigational +12, question -6, comparison -8, head-term likeness (seed + <=1 extra word +14, +2 words +6), autocomplete rank (best suggestion slot: +4 at rank 0 down to +0 at rank 4+); clamp 5-95.
- Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
+ Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), non-English language word -34 (v2.1, unless the seed names that language — the blog is English), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
  Opportunity 0-100: 0.5*(100-difficulty) + intent fit (Informational +10, Commercial +13, Transactional +3, Navigational -12) + (relevance-55)*0.6 + long-tail bonus (wc>=5: +4, wc>=7: +2) + comparison bonus +6; clamp 0-100.
- Clusters: FIXED taxonomy of 12 names only (see CLUSTER_TAXONOMY); every keyword gets exactly one.
+ Clusters: FIXED taxonomy of 12 names only (see CLUSTER_TAXONOMY); every keyword gets exactly one. v2.1 widened the rule coverage (audiences/sectors, brands & platforms, list/directory phrasing, definitional phrases, plurals) after a real 'ai tools' export put 27% in 'Other' — same 12 names, 'Other' now ~2%.
 """
 import asyncio, os, re, ssl
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Keyword Research API", version="2.0.0")
+app = FastAPI(title="Keyword Research API", version="2.1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173","http://127.0.0.1:5173","http://localhost:4173","http://127.0.0.1:4173"], allow_methods=["*"], allow_headers=["*"])
 UA={"User-Agent":"Mozilla/5.0 (KeywordResearchTool/1.0)"}
 TIMEOUT=6.0
@@ -103,6 +103,9 @@ OFFTOPIC_WORDS={
 }
 OFFTOPIC_PHRASES={"world cup":"sports","champions league":"sports","super bowl":"sports","video game":"gaming","video games":"gaming"}
 GEO_WORDS={"india","pakistan","malta","usa","uk","uae","canada","australia","germany","france","italy","spain","portugal","netherlands","belgium","switzerland","austria","ireland","zealand","singapore","malaysia","indonesia","philippines","vietnam","thailand","japan","korea","china","brazil","mexico","argentina","chile","colombia","peru","egypt","nigeria","kenya","morocco","algeria","turkey","iran","iraq","afghanistan","bangladesh","nepal","lanka","dubai","qatar","saudi","kuwait","oman","bahrain","london","paris","york","california","texas","florida","ohio","karachi","lahore","delhi","mumbai","bangalore","hyderabad","chennai","kolkata","pune"}
+# Non-English language names (v2.1). The blog is English, so a keyword naming another
+# language is off-audience — penalised like a geo word, UNLESS the seed names that language.
+LANGUAGE_WORDS={"hindi","urdu","spanish","espanol","español","bangla","bengali","tamil","telugu","marathi","punjabi","gujarati","kannada","malayalam","odia","assamese","arabic","french","german","portuguese","russian","chinese","mandarin","cantonese","japanese","korean","turkish","italian","dutch","vietnamese","indonesian","malay","tagalog","filipino","persian","farsi","swahili","nepali","sinhala","thai","polish","ukrainian","romanian","hungarian","czech","greek","swedish","norwegian","danish","finnish","hebrew","pashto","sindhi","burmese","khmer","lao","mongolian","amharic","hausa","yoruba","igbo","zulu","somali","uzbek","kazakh","azerbaijani","georgian","armenian","serbian","croatian","bulgarian","slovak","slovenian","lithuanian","latvian","estonian","icelandic","irish","welsh","catalan","basque","galician"}
 
 def difficulty(kw, typ, intent, n_sources=1, seed="", best_rank=None):
     words=kw.lower().split(); wc=len(words)
@@ -152,6 +155,7 @@ def relevance(kw, seed, typ, intent, n_sources=1, best_rank=None):
         if phrase in low and phrase not in seed_low: hit_cats.add(cat)
     score-=30*len(hit_cats)
     if (wset & GEO_WORDS) and not (seed_set & GEO_WORDS): score-=34  # geo-specific promo/localised topic
+    if (wset & LANGUAGE_WORDS) - seed_set: score-=34  # non-English language the seed itself does not name
     if any(w.isdigit() and w not in YEAR_WORDS for w in words) and any(w in {"year","years","month","months","day","days"} for w in words):
         score-=18  # giveaway-style phrasing, e.g. '<n> year free ...'
     if intent=="Navigational": score-=12
@@ -163,28 +167,37 @@ def opportunity(diff, typ, intent, wc, rel=55):
     return max(0,min(100,round(score)))
 
 CLUSTER_TAXONOMY=["Questions & How-To","Comparisons","Best & Top Picks","Pricing & Plans","Free & Alternatives","Guides & Tutorials","Business & Work","Models & Features","Downloads & Access","Prompts & Use Cases","News & 2026","Other"]
+# Brand / platform names -> Models & Features (unless the word is part of the seed itself,
+# otherwise a brand seed like 'chatgpt' would swallow its whole taxonomy).
+BRAND_WORDS={"chatgpt","chat","gpt","claude","gemini","grok","copilot","perplexity","google","microsoft","photoshop","capcut","davinci","excel","vscode","github","cursor","freecodecamp","mcp","veo"}
+INSTITUTION_WORDS={"stanford","princeton","gatech","wustl","asu","iu"}
 def cluster_for(kw, seed):
     low=kw.lower(); words=low.split(); wset=set(words); padded=f" {low} "
-    if any(w in wset for w in ["download","install","login","signup","apk"]) or "sign in" in low or "sign up" in low or any(p in low for p in ["for pc","for windows","for mac","for android","for ios"]):
+    seed_set=set(seed.lower().split())
+    if any(w in wset for w in ["download","downloads","install","login","signup","apk","error","status","mac","windows","android","ios"]) or "sign in" in low or "sign up" in low or any(p in low for p in ["for pc","for windows","for mac","for android","for ios"]):
         return "Downloads & Access"
-    if any(w in wset for w in ["price","pricing","cost","plan","plans","subscription","membership","billing","discount","coupon","tiers","buy","plus","premium"]) or "worth it" in low or low.rstrip().endswith((" pro"," go")) or " pro " in padded:
+    if any(w in wset for w in ["price","pricing","cost","plan","plans","subscription","subscriptions","membership","billing","discount","discounts","coupon","coupons","tiers","buy","plus","premium","sale","deals","gift"]) or "worth it" in low or "black friday" in low or low.rstrip().endswith((" pro"," go")) or " pro " in padded:
         return "Pricing & Plans"
-    if " vs " in padded or "versus" in wset or "compared" in wset or "difference" in wset:
+    if " vs " in padded or "versus" in wset or "compared" in wset or "difference" in wset or "comparison" in wset or "comparisons" in wset or "better than" in low or "similar to" in low:
         return "Comparisons"
-    if "free" in wset or "alternative" in wset or "alternatives" in wset:
+    if "like" in words:
+        i=words.index("like")
+        if i+1<len(words) and words[i+1] not in seed_set:
+            return "Comparisons"
+    if any(w in wset for w in ["free","alternative","alternatives","except","besides","instead"]):
         return "Free & Alternatives"
-    if any(w in wset for w in ["best","top","review","reviews","recommended"]):
-        return "Best & Top Picks"
-    if any(w in wset for w in ["business","work","job","jobs","resume","marketing","seo","money","productivity","freelancer","freelancers","enterprise","company","sales","career","customers"]):
+    if any(w in wset for w in ["business","work","job","jobs","resume","marketing","marketers","seo","money","productivity","freelancer","freelancers","enterprise","company","sales","career","customer","customers","service","services","student","students","teacher","teachers","school","education","healthcare","health","interview","interviews","project","management","brand","affiliate","presentation","presentations","research","writing","content","creation","design","market"]) or (wset & INSTITUTION_WORDS) or "pwc" in low:
         return "Business & Work"
-    if any(w in wset for w in ["prompt","prompts","examples","ideas","templates","template","generator"]):
+    if any(w in wset for w in ["prompt","prompts","examples","ideas","templates","template","generator","uses","applications"]):
         return "Prompts & Use Cases"
-    if any(w in wset for w in ["tutorial","guide","guides","checklist","course","beginners","learn"]) or "how to" in low:
+    if any(w in wset for w in ["tutorial","tutorials","guide","guides","guidebook","guidelines","guidance","checklist","course","courses","beginners","learn","learning","tips","tricks","explained","meaning","synonym","certification","proficiency","workshop","study"]) or "how to" in low or "what is" in low or "what are" in low or "how many" in low:
         return "Guides & Tutorials"
-    if any(w in wset for w in ["model","models","image","images","photo","photos","video","audio","voice","code","coding","version","feature","features","settings","api"]):
+    if any(w in wset for w in ["model","models","image","images","photo","photos","video","videos","audio","voice","voices","code","coding","version","versions","feature","features","settings","api","app","apps","editing","music","picture","pictures","search","engineering","restrictions","censorship","humanize","humanizer","genai","extension","extensions","browser","chrome","translate","translation","check","checker","agent","agents","bot","bots"]) or ((wset & BRAND_WORDS) - seed_set) or any(w.isdigit() and w not in YEAR_WORDS for w in words):
         return "Models & Features"
     if (wset & YEAR_WORDS) or any(w in wset for w in ["latest","new","update","updates","release","released","news","announced"]):
         return "News & 2026"
+    if any(w in wset for w in ["best","top","review","reviews","recommended","popular","list","lists","directory","marketplace","hub","website","brands","topics","name","available","hunt","technologies","platforms","skills"]) or "starting with" in low or "should know" in low or "people use" in low or "we use" in low:
+        return "Best & Top Picks"
     if words and words[0] in QUESTION_WORDS:
         return "Questions & How-To"
     return "Other"
