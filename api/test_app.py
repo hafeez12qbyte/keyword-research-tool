@@ -240,3 +240,86 @@ def test_v3_brief_internal_links_mocked(monkeypatch):
         assert set(link.keys())=={"title","url"} and link["url"].startswith("https://solobizaitools.blogspot.com/")
     r2=client.post("/api/brief", json={"keyword":"best pizza ovens for home"})
     assert r2.json()["internal_links"]==[]
+
+# ---------------- security hardening tests ----------------
+MALICIOUS_RSS="""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<item><title>Good Post About AI Tools</title><link>https://solobizaitools.blogspot.com/2026/12/good-post.html</link></item>
+<item><title>JS Scheme Post</title><link>javascript:alert(1)</link></item>
+<item><title>Evil Host Post</title><link>https://evil.example.com/phish</link></item>
+<item><title>Lookalike Host Post</title><link>https://solobizaitools.blogspot.com.evil.example.com/x</link></item>
+<item><title>HTTP Downgrade Post</title><link>http://solobizaitools.blogspot.com/2026/12/x.html</link></item>
+<item><title>&lt;script&gt;alert(1)&lt;/script&gt; AI Tools Guide</title><link>https://solobizaitools.blogspot.com/2026/12/html-title.html</link></item>
+<item><title>Protocol Relative</title><link>//solobizaitools.blogspot.com/x</link></item>
+</channel></rss>"""
+
+def test_sec_feed_url_sanitisation():
+    posts=_m.parse_posts(MALICIOUS_RSS)
+    urls=[p["url"] for p in posts]
+    # Only https URLs on the exact SoloBiz host survive — javascript:, evil host,
+    # lookalike subdomain, http downgrade and protocol-relative are all dropped.
+    assert urls==["https://solobizaitools.blogspot.com/2026/12/good-post.html",
+                  "https://solobizaitools.blogspot.com/2026/12/html-title.html"], urls
+    for p in posts:
+        assert p["url"].startswith("https://solobizaitools.blogspot.com/")
+    # HTML in a title is kept as inert plain text (React escapes on render), never markup.
+    html_post=[p for p in posts if "html-title" in p["url"]][0]
+    assert "<script>alert(1)</script>" in html_post["title"]
+    # covered/internal links can therefore only ever point at the real blog.
+    hit=_m.covered_for("good post about ai tools", posts)
+    assert hit is not None and hit["url"].startswith("https://solobizaitools.blogspot.com/")
+    for link in _m.internal_links_for("good post about ai tools", posts):
+        assert link["url"].startswith("https://solobizaitools.blogspot.com/")
+
+def test_sec_feed_xxe_and_size_guards():
+    xxe="""<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>
+<rss version="2.0"><channel><item><title>&xxe;</title><link>https://solobizaitools.blogspot.com/a</link></item></channel></rss>"""
+    assert _m.parse_posts(xxe)==[]
+    laughs="""<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lollollollollollollollollol">]>
+<rss version="2.0"><channel><item><title>&lol;</title><link>https://solobizaitools.blogspot.com/a</link></item></channel></rss>"""
+    assert _m.parse_posts(laughs)==[]
+    assert _m.parse_trends(xxe)==[]
+    assert _m.parse_posts("x"*(1_000_001))==[]  # oversized payload rejected
+    many="<rss version='2.0'><channel>"+ "".join(
+        f"<item><title>Post Number {i} About AI Tools</title><link>https://solobizaitools.blogspot.com/p{i}</link></item>" for i in range(500))+"</channel></rss>"
+    assert len(_m.parse_posts(many))<=200  # item cap
+
+def test_sec_cors_no_wildcard():
+    r=client.get("/api/health", headers={"Origin":"https://evil.example.com"})
+    assert r.status_code==200
+    assert "access-control-allow-origin" not in {k.lower() for k in r.headers.keys()}
+    r2=client.options("/api/research", headers={"Origin":"https://evil.example.com","Access-Control-Request-Method":"POST"})
+    assert "access-control-allow-origin" not in {k.lower() for k in r2.headers.keys()}
+
+def test_sec_oversized_inputs():
+    assert client.post("/api/research", json={"seed":"a"*101}).status_code in (400,422)
+    assert client.post("/api/brief", json={"keyword":"a"*101}).status_code in (400,422)
+    big=client.post("/api/research", content=b'{"seed":"' + b"a"*20000 + b'"}', headers={"Content-Type":"application/json"})
+    assert big.status_code==413, big.status_code
+
+def test_sec_rate_limit_429(monkeypatch):
+    async def no_google(client, q, ds=None): return []
+    async def no_other(client, q): return []
+    async def no_posts(client): return []
+    monkeypatch.setattr(_m, "fetch_google", no_google)
+    monkeypatch.setattr(_m, "fetch_bing", no_other)
+    monkeypatch.setattr(_m, "fetch_ddg", no_other)
+    monkeypatch.setattr(_m, "get_posts", no_posts)
+    _m._rl_hits.clear()
+    hdr={"X-Forwarded-For":"203.0.113.99"}
+    codes=[client.post("/api/research", json={"seed":"ai tools"}, headers=hdr).status_code for _ in range(12)]
+    assert codes[:10]==[200]*10, codes
+    assert codes[10]==429 and codes[11]==429, codes
+    r=client.post("/api/research", json={"seed":"ai tools"}, headers=hdr)
+    assert "wait" in r.json()["detail"].lower()
+    # a different IP is unaffected
+    assert client.post("/api/research", json={"seed":"ai tools"}, headers={"X-Forwarded-For":"203.0.113.100"}).status_code==200
+    _m._rl_hits.clear()
+
+def test_sec_generic_error_shape():
+    r=client.post("/api/research", content=b"{not valid json", headers={"Content-Type":"application/json"})
+    assert r.status_code==422
+    body=r.text.lower()
+    assert "traceback" not in body and "exception" not in body
+    r2=client.get("/api/does-not-exist")
+    assert r2.status_code==404 and "traceback" not in r2.text.lower()

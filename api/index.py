@@ -5,6 +5,7 @@ Sources tested live 2026-12-06 from build VM:
  - Bing osjson: MIXED — urllib probe returned 204 empty, but via the app httpx client it returned suggestions in the live smoke test; handled gracefully either way, never crashes search.
  - DuckDuckGo ac (v3): WORKED (200, suggestions) — wired in as the 4th source on a bounded subset of queries, same graceful-failure handling.
 v3 additions: optional "deep" research (full A-Z letter expansion, ~103 upstream calls max vs 63 normal); GET /api/trends from the Google Trends daily RSS (US) — a headlines panel only, traffic strings exactly as published, cached 30 min, failure returns an empty list; SoloBiz RSS integration — research rows gain "covered_by" when a published SoloBiz post already covers the keyword, and /api/brief gains "internal_links" with real published post titles/URLs (feed cached 30 min, failure silently disables both).
+Security hardening (2026-12-06): NO CORS middleware (same-origin app; local dev via Vite proxy); per-IP in-memory rate limits (research 10/min, brief 20/min, 429) + 16 KB body cap (413) — serverless per-instance best-effort; seed/keyword capped at 100 chars; feed fetches capped at 1 MB / 200 items and parsed with DOCTYPE/ENTITY rejection (XXE / billion-laughs guard); feed post URLs are sanitised in the backend — only https://solobizaitools.blogspot.com links are ever returned in covered_by / internal_links; a global handler returns generic error messages (no exception text). Response security headers (CSP, nosniff, frame denial, etc.) are set at the edge in deploy/vercel.json. No user-supplied URL is ever fetched: upstreams are fixed hosts only (Google/YouTube/Bing/DuckDuckGo suggest, Google Trends RSS, SoloBiz Blogger RSS) — no SSRF surface.
 Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing relevance and broken clusters:
  Difficulty 0-100 (varies per keyword, never one value per type): base by word count (1:88,2:74,3:60,4:48,5:38,6:31,7:26,8+:22), minus specificity (each content word beyond 2: -2, cap -6), plus competition signals: +4 per extra source (cap +8), commercial modifier +10/+6/+3 by length, year term +4, transactional +5, navigational +12, question -6, comparison -8, head-term likeness (seed + <=1 extra word +14, +2 words +6), autocomplete rank (best suggestion slot: +4 at rank 0 down to +0 at rank 4+); clamp 5-95.
  Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), non-English language word -34 (v2.1, unless the seed names that language — the blog is English), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
@@ -13,14 +14,53 @@ Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing r
 """
 import asyncio, os, re, ssl, time
 import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 app = FastAPI(title="Keyword Research API", version="3.0.0")
-app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173","http://127.0.0.1:5173","http://localhost:4173","http://127.0.0.1:4173"], allow_methods=["*"], allow_headers=["*"])
+# SECURITY: no CORS middleware at all. The frontend is same-origin in production
+# (Vercel serves the SPA and /api from one origin) and local dev goes through the
+# Vite proxy, so no cross-origin access is needed — browsers get no
+# Access-Control-Allow-Origin back, and cross-origin reads are blocked by default.
+
+# --- Abuse guard: per-IP in-memory rate limits + request-body size cap.
+# Serverless caveat: on Vercel each function instance keeps its own counters, so
+# this is best-effort throttling per instance, not a global quota (see README).
+RL_WINDOW=60.0
+RL_LIMITS={"/api/research":10,"/api/brief":20}  # requests per window per IP
+MAX_BODY_BYTES=16384
+_rl_hits={}
+def _client_ip(request):
+    fwd=request.headers.get("x-forwarded-for","")
+    if fwd: return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+def _rate_ok(ip, path):
+    limit=RL_LIMITS.get(path)
+    if not limit: return True
+    now=time.time(); key=(ip,path)
+    hits=[t for t in _rl_hits.get(key,[]) if now-t<RL_WINDOW]
+    if len(hits)>=limit:
+        _rl_hits[key]=hits; return False
+    hits.append(now); _rl_hits[key]=hits; return True
+
+@app.middleware("http")
+async def abuse_guard(request: Request, call_next):
+    if request.url.path in RL_LIMITS:
+        clen=request.headers.get("content-length")
+        if clen and clen.isdigit() and int(clen)>MAX_BODY_BYTES:
+            return JSONResponse(status_code=413, content={"detail":"Request body too large."})
+        if not _rate_ok(_client_ip(request), request.url.path):
+            return JSONResponse(status_code=429, content={"detail":"Too many requests — please wait a minute and try again."})
+    return await call_next(request)
+
+@app.exception_handler(Exception)
+async def unhandled_error(request: Request, exc: Exception):
+    # Generic message only — never leak exception text or tracebacks to clients.
+    return JSONResponse(status_code=500, content={"detail":"Something went wrong. Please try again."})
 UA={"User-Agent":"Mozilla/5.0 (KeywordResearchTool/1.0)"}
 TIMEOUT=6.0
 QUESTION_PREFIXES=["how","what","why","when","which","best","can","is"]
@@ -97,9 +137,20 @@ CACHE_TTL=1800.0
 _trends_cache={"at":0.0,"data":[]}
 _posts_cache={"at":0.0,"data":[]}
 
+MAX_FEED_BYTES=1_000_000
+MAX_FEED_ITEMS=200
+def _parse_xml(xml_text):
+    # Defensive RSS parsing: reject oversized payloads and any DOCTYPE/ENTITY
+    # declarations (kills XXE and billion-laughs entity expansion in stdlib ET).
+    if not xml_text or len(xml_text)>MAX_FEED_BYTES: return None
+    head=xml_text[:4096].lower()
+    if "<!doctype" in head or "<!entity" in head: return None
+    try: return ET.fromstring(xml_text)
+    except Exception: return None
+
 def parse_trends(xml_text, limit=20):
-    try: root=ET.fromstring(xml_text)
-    except Exception: return []
+    root=_parse_xml(xml_text)
+    if root is None: return []
     out=[]
     for item in root.iter("item"):
         title=(item.findtext("title") or "").strip()
@@ -115,21 +166,37 @@ async def get_trends(client):
     if _trends_cache["data"] and now-_trends_cache["at"]<CACHE_TTL: return _trends_cache["data"]
     try:
         r=await client.get(TRENDS_RSS_URL,params={"geo":"US"},headers=UA,timeout=TIMEOUT)
-        if r.status_code!=200: return _trends_cache["data"]
+        if r.status_code!=200 or len(r.content)>MAX_FEED_BYTES: return _trends_cache["data"]
         data=parse_trends(r.text)
     except Exception:
         return _trends_cache["data"]
     if data: _trends_cache.update({"at":now,"data":data})
     return _trends_cache["data"]
 
+FEED_ALLOWED_HOST="solobizaitools.blogspot.com"
+def _safe_post(title, link):
+    # Feed content is untrusted: a post is only ever returned when its URL is
+    # https on the real SoloBiz host. Anything else (javascript:, other hosts,
+    # protocol-relative, malformed) is dropped HERE, in the backend, so the
+    # frontend can never render a hostile href. Titles stay plain text
+    # (React escapes them on render).
+    try: u=urlparse(link)
+    except Exception: return None
+    if u.scheme!="https" or (u.hostname or "")!=FEED_ALLOWED_HOST: return None
+    title=" ".join(str(title).split())[:300]
+    if not title: return None
+    return {"title":title,"url":link}
+
 def parse_posts(xml_text):
-    try: root=ET.fromstring(xml_text)
-    except Exception: return []
+    root=_parse_xml(xml_text)
+    if root is None: return []
     out=[]
     for item in root.iter("item"):
         title=(item.findtext("title") or "").strip()
         link=(item.findtext("link") or "").strip()
-        if title and link: out.append({"title":title,"url":link})
+        post=_safe_post(title, link)
+        if post: out.append(post)
+        if len(out)>=MAX_FEED_ITEMS: break
     return out
 
 async def get_posts(client):
@@ -137,7 +204,7 @@ async def get_posts(client):
     if _posts_cache["data"] and now-_posts_cache["at"]<CACHE_TTL: return _posts_cache["data"]
     try:
         r=await client.get(SOLOBIZ_FEED_URL,params={"alt":"rss","max-results":150},headers=UA,timeout=10.0)
-        if r.status_code!=200: return _posts_cache["data"]
+        if r.status_code!=200 or len(r.content)>MAX_FEED_BYTES: return _posts_cache["data"]
         data=parse_posts(r.text)
     except Exception:
         return _posts_cache["data"]
@@ -393,6 +460,7 @@ async def research(body: ResearchIn):
 async def brief(body: BriefIn):
     kw=" ".join(body.keyword.strip().split())
     if len(kw)<3: raise HTTPException(status_code=400, detail="Keyword must be at least 3 characters.")
+    if len(kw)>100: raise HTTPException(status_code=400, detail="Keyword is too long (max 100 characters).")
     async with _new_client() as client:
         posts=await get_posts(client)
     internal_links=internal_links_for(kw, posts)
@@ -401,8 +469,8 @@ async def brief(body: BriefIn):
     meta=f"Learn about {kw}: what works, what to avoid, real examples and a simple checklist. A practical, no-hype guide for freelancers and small businesses."
     if len(meta)>155: meta=meta[:152].rsplit(" ",1)[0]+"..."
     faqs=[]
-    for q in (body.related_questions or []):
-        qq=" ".join(str(q).strip().split())
+    for q in (body.related_questions or [])[:20]:
+        qq=" ".join(str(q).strip().split())[:200]
         if qq and qq.lower() not in [f.lower() for f in faqs]:
             faqs.append(qq if qq.endswith("?") else qq+"?")
         if len(faqs)>=5: break
