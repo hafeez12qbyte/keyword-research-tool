@@ -1,4 +1,4 @@
-# Keyword Research Tool — $0 MVP
+# Keyword Research Tool — $0 MVP (v2 scoring)
 
 Free keyword research for blogging, built for the SoloBiz AI Tools blog. **No fake numbers:** there is NO exact search volume or CPC anywhere — those require paid databases (Ahrefs/Semrush/DataForSEO). Difficulty and Opportunity are documented heuristic *estimates* from free signals.
 
@@ -15,7 +15,7 @@ cd frontend
 npm install
 npm run dev   # http://localhost:5173, proxies /api -> :8000
 ```
-Deploy copy: `deploy/` is a self-contained Vercel app (Vite root + `api/index.py`, `vercel.json` rewrites `/api/(.*)` -> `/api/index`, SPA fallback, maxDuration 60). Not deployed yet — deploy only on Hafeez's word.
+Deploy copy: `deploy/` is a self-contained Vercel app (Vite root + `api/index.py`, `vercel.json` rewrites `/api/(.*)` -> `/api/index`, SPA fallback, maxDuration 60). It is what the GitHub repo holds and is LIVE on Vercel (auto-redeploys on push to main).
 
 ## Data sources — tested live 2026-12-06 from the build VM
 | Source | Endpoint | Result |
@@ -30,10 +30,14 @@ Expansion per search (bounded, 55 upstream calls max, concurrent via httpx, 6s p
 
 Note on this VM: its egress proxy uses a self-signed cert chain and a NO_PROXY value httpx cannot parse, so the backend passes the env proxy explicitly with the system CA bundle (`ssl.create_default_context()`). On a normal machine / Vercel the proxy env is unset and it connects directly — same code path.
 
-## Scoring (documented heuristics, estimates only)
-- **Difficulty 0–100:** base by word count (1:85, 2:70, 3:55, 4:40, 5+:28); question −10; comparison −5; commercial head term (best/top/buy/price, ≤4 words) +12; transactional +5; clamped 5–95.
-- **Opportunity 0–100:** 0.65×(100−difficulty) + intent fit (Informational +18, Commercial +12, Transactional +2, Navigational −12) + long-tail bonus (≥4 words: +10) + question bonus +8; clamped 0–100.
-- **Intent:** rule-based (Transactional / Commercial / Navigational / Informational). **Type:** seed / question / comparison / commercial / long-tail / core. **Cluster:** grouped by theme (Questions & How-To, Comparisons, Free, Best/Top Picks, Guides & Tutorials, Fresh/2026, "For <audience>", else first non-seed theme word, seed itself = Core Topic).
+## Scoring v2 (documented heuristics, estimates only)
+v1's scoring had three proven flaws (from a real 495-row export, seed `chatgpt`): 95 keywords tied at opportunity 89, every question had difficulty exactly 18, and clustering produced 119 clusters including 1-item junk names. v2 fixes all three:
+
+- **Difficulty 0–100 — varies per keyword:** base by word count (1:88, 2:74, 3:60, 4:48, 5:38, 6:31, 7:26, 8+:22); specificity (each content word beyond 2: −2, cap −6); competition signals: +4 per extra source (cap +8), commercial modifier +10/+6/+3 by length, year term +4, transactional +5, navigational +12, question −6, comparison −8, head-term likeness (seed + ≤1 extra word: +14; +2 words: +6), autocomplete rank (+4 at rank 0 → +0 at rank 4+); clamped 5–95.
+- **Relevance 0–100 (new, returned as `relevance_score`):** start 55; +6 exact seed-phrase containment (+3 all seed words, −8 partial, −18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 → +0 at rank 6+); blog-fit words +5 each (cap +20) plus phrases ("worth it" +6, "how to" +4); year +4; "for \<audience\>" +8 for a known audience / +3 otherwise; product vocab +4 each (cap +8). Penalties: off-topic category (sports / gaming / entertainment / emergency services) −30 per category **unless the seed itself belongs to that category**, geo-specific word −34 (unless the seed has one), digit+time-unit giveaway phrasing ("\<n\> year free …") −18, navigational intent −12; clamped 0–100.
+- **Opportunity 0–100:** 0.5×(100−difficulty) + intent fit (Informational +10, Commercial +13, Transactional +3, Navigational −12) + (relevance−55)×0.6 + long-tail bonus (≥5 words: +4; ≥7: +2) + comparison bonus +6; clamped 0–100.
+- **Intent:** rule-based (Transactional / Commercial / Navigational / Informational). **Type:** seed / question / comparison / commercial / long-tail / core.
+- **Clusters — FIXED taxonomy of exactly 12 names:** Questions & How-To · Comparisons · Best & Top Picks · Pricing & Plans · Free & Alternatives · Guides & Tutorials · Business & Work · Models & Features · Downloads & Access · Prompts & Use Cases · News & 2026 · Other. Every keyword gets exactly one cluster, chosen by the first matching rule in that priority order (access → pricing → comparison → free → best → business → prompts → guides → models → news → question → other).
 
 ## API
 - `GET /api/health` · `GET /api/sources` (live check of upstream sources)
@@ -43,11 +47,16 @@ Note on this VM: its egress proxy uses a self-signed cert chain and a NO_PROXY v
 ## Frontend features
 Seed search with loading/error states; stats header; filters (text, intent, type, min opportunity); sortable table; cluster grouping toggle; save keywords (localStorage); CSV export of filtered rows; click a keyword → blog brief panel; honest UI note: "No fake volume — scores are estimates from free signals." Design: deep indigo #1e1b4b + amber #fbbf24, responsive/mobile layout.
 
-## QA results (2026-12-06)
-- Backend pytest: **4/4 passed** in `backend/` AND **4/4 passed** against `deploy/api/index.py` (health, research shape + scoring bounds + stats↔rows reconcile, brief shape + meta ≤155, bad input 400/422).
-- Live smoke, seed `ai tools for freelancers` (~3s): **84 keywords** — sources google + youtube + bing; 21 questions; avg opportunity 72.1; types: commercial 31, long-tail 28, question 21, core 3, seed 1. (Counts vary slightly run to run — autocomplete is live data.)
-- Live uvicorn smoke: /api/health, /api/sources (all 3 live), /api/brief, and 400 on short seed all verified.
-- `npm run build`: ✅ frontend/ and ✅ deploy/.
+## QA results
+**v1 (2026-12-06):** Backend pytest 4/4 in `backend/` and `deploy/`; live smoke `ai tools for freelancers`: 84 keywords, avg opportunity 72.1; `npm run build` ✅ frontend/ and deploy/.
+
+**v2 (2026-12-06):** Backend pytest **8/8 passed** in `backend/` AND **8/8 passed** against `deploy/api/index.py` (original 4 + new v2 tests: question difficulty varies, junk scores below good, seed-category guard, clusters ⊆ taxonomy). Regression on a fresh live `chatgpt` research run (493 rows, TestClient):
+- Distinct difficulty values among question keywords: **44** (v1: effectively 1 dominant value, 18) — requirement ≥5 ✅
+- Share of rows at the single most common opportunity score: **8.1%** (v1: 95/495 = 19.2% at 89) — requirement <15% ✅
+- Cluster count: **exactly 12**, all from the fixed taxonomy (v1: 119) ✅
+- Named junk examples all in the **bottom half** by opportunity (live ranks 251–311 of ~494): "can chatgpt call the police" (opp 34), "can chatgpt win the ucl" (34), "can chatgpt win the world cup" (38), "can chatgpt make a roblox game" (40), "what chatgpt 1 year free give malta" (35). Named good examples all in the **top ~11%**: "is chatgpt plus worth it 2026" (66), "chatgpt vs claude vs gemini" (68), "best chatgpt prompts for business" (60), "chatgpt free vs paid" (61) ✅
+- Stats header still reconciles with rows; all scores within 0–100; avg opportunity 40.8 ✅
+- `npm run build`: ✅ deploy/ (frontend unchanged by v2).
 
 ## Limitations
 - No search volume / CPC (paid data — deliberately not faked). No Google Trends signal.

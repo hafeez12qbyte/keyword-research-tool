@@ -2,9 +2,10 @@ import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
 from fastapi.testclient import TestClient
 try:
-    from app import app as _a
+    import app as _m
 except Exception:
-    from index import app as _a
+    import index as _m
+_a=_m.app
 client=TestClient(_a)
 
 def test_health():
@@ -26,9 +27,50 @@ def test_research_shape_and_reconcile(monkeypatch=None):
     if rows: assert abs(s["avg_opportunity"]-round(sum(x["opportunity_score"] for x in rows)/len(rows),1))<0.11
     for x in rows:
         assert 0<=x["opportunity_score"]<=100 and 0<=x["difficulty"]<=100
+        assert 0<=x["relevance_score"]<=100
+        assert x["cluster"] in _m.CLUSTER_TAXONOMY
         assert x["word_count"]==len(x["keyword"].split())
         assert x["intent"] in ("Informational","Commercial","Transactional","Navigational")
         assert x["sources"]
+    assert s["clusters"]<=12
+
+def _score(kw, seed="chatgpt", sources=("google",)):
+    typ,intent=_m.classify(kw,seed)
+    n=len(sources)
+    diff=_m.difficulty(kw,typ,intent,n,seed,None)
+    rel=_m.relevance(kw,seed,typ,intent,n,None)
+    return diff, rel, _m.opportunity(diff,typ,intent,len(kw.split()),rel)
+
+def test_v2_question_difficulty_varies():
+    # v1 flaw: every question had difficulty 18. v2 must spread questions widely.
+    qs=["can chatgpt write code","how chatgpt works","what chatgpt plus costs in 2026",
+        "is chatgpt better than gemini for writing long business reports","can chatgpt help",
+        "how to use chatgpt for seo content briefs and marketing plans","is chatgpt free",
+        "which chatgpt model is best for coding","what is chatgpt","how chatgpt makes money from subscriptions"]
+    vals={_score(q)[0] for q in qs}
+    assert len(vals)>=5, vals
+
+def test_v2_relevance_junk_below_good():
+    junk=["can chatgpt call the police","can chatgpt win the ucl","can chatgpt win the world cup",
+          "can chatgpt make a roblox game","what chatgpt 1 year free give malta"]
+    good=["is chatgpt plus worth it 2026","chatgpt vs claude vs gemini",
+          "best chatgpt prompts for business","chatgpt free vs paid"]
+    junk_opp=[_score(k)[2] for k in junk]; good_opp=[_score(k)[2] for k in good]
+    assert max(junk_opp) < min(good_opp), (junk_opp, good_opp)
+
+def test_v2_seed_category_guard():
+    # A keyword in the seed's own category must not be punished as off-topic.
+    in_cat=_score("best football boots for winter matches", seed="football")[1]
+    off_cat=_score("best football boots for winter matches", seed="chatgpt")[1]
+    assert in_cat > off_cat
+
+def test_v2_clusters_fixed_taxonomy():
+    samples=["chatgpt","how chatgpt works","chatgpt vs gemini","best chatgpt prompts","chatgpt pricing plans",
+             "chatgpt free alternative","chatgpt tutorial guide","chatgpt for business marketing","chatgpt image model",
+             "chatgpt download for windows","chatgpt news 2026 update","chatgpt zqx wobble"]
+    for kw in samples:
+        assert _m.cluster_for(kw,"chatgpt") in _m.CLUSTER_TAXONOMY, kw
+    assert len(_m.CLUSTER_TAXONOMY)<=12
 
 def test_brief():
     r=client.post("/api/brief", json={"keyword":"ai tools for freelancers","related_questions":["how ai tools for freelancers work"]})

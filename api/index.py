@@ -4,9 +4,11 @@ Sources tested live 2026-12-06 from build VM:
  - YouTube Suggest (ds=yt): WORKED (200, suggestions, sparse)
  - Bing osjson: MIXED — urllib probe returned 204 empty, but via the app httpx client it returned suggestions in the live smoke test; handled gracefully either way, never crashes search.
 Trend/Google Trends: omitted — no reliable lightweight $0 endpoint responded quickly; Opportunity Score uses documented heuristics only.
-Heuristics (documented, estimates only):
- Difficulty 0-100: base by word count (1:85,2:70,3:55,4:40,5+:28), question -10, comparison -5, commercial head term (best/top/buy/price + short) +12, clamp 5-95.
- Opportunity 0-100: 0.65*(100-difficulty) + intent fit (Informational +18, Commercial +12, Transactional +2, Navigational -12) + long-tail bonus (wc>=4: +10) + question bonus +8, clamp 0-100.
+Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing relevance and broken clusters:
+ Difficulty 0-100 (varies per keyword, never one value per type): base by word count (1:88,2:74,3:60,4:48,5:38,6:31,7:26,8+:22), minus specificity (each content word beyond 2: -2, cap -6), plus competition signals: +4 per extra source (cap +8), commercial modifier +10/+6/+3 by length, year term +4, transactional +5, navigational +12, question -6, comparison -8, head-term likeness (seed + <=1 extra word +14, +2 words +6), autocomplete rank (best suggestion slot: +4 at rank 0 down to +0 at rank 4+); clamp 5-95.
+ Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
+ Opportunity 0-100: 0.5*(100-difficulty) + intent fit (Informational +10, Commercial +13, Transactional +3, Navigational -12) + (relevance-55)*0.6 + long-tail bonus (wc>=5: +4, wc>=7: +2) + comparison bonus +6; clamp 0-100.
+ Clusters: FIXED taxonomy of 12 names only (see CLUSTER_TAXONOMY); every keyword gets exactly one.
 """
 import asyncio, os, re, ssl
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
@@ -15,7 +17,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Keyword Research API", version="1.0.0")
+app = FastAPI(title="Keyword Research API", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:5173","http://127.0.0.1:5173","http://localhost:4173","http://127.0.0.1:4173"], allow_methods=["*"], allow_headers=["*"])
 UA={"User-Agent":"Mozilla/5.0 (KeywordResearchTool/1.0)"}
 TIMEOUT=6.0
@@ -85,38 +87,107 @@ def classify(kw, seed):
     else: intent="Informational"
     return typ,intent
 
-def difficulty(kw, typ, intent):
-    wc=len(kw.split())
-    base={1:85,2:70,3:55,4:40}.get(wc,28)
+YEAR_WORDS={"2024","2025","2026","2027"}
+COMMERCIAL_MODIFIERS={"best","top","buy","price","pricing","cost","cheap","discount","coupon","review","reviews"}
+CONTENT_STOP={"the","a","an","for","and","or","to","of","in","on","with","your","you","can","is","are","how","what","why","when","which","who","do","does","should","will","it","its","my","me","i","am","was","were","be","been","get","gets"}
+BLOG_FIT_WORDS={"best","top","vs","versus","alternative","alternatives","free","tutorial","guide","guides","how","examples","tips","checklist","review","reviews","prompts","prompt","pricing","price","cost","worth","compare","compared","difference","beginners","step"}
+PRODUCT_WORDS={"plus","pro","premium","plan","plans","model","models","app","apps","tool","tools","software","subscription","account","version","features","feature","ai"}
+AUDIENCE_WORDS={"business","beginners","students","work","freelancers","freelancer","teachers","writers","writing","coding","developers","marketing","seo","content","creators","school","jobs","productivity"}
+# Off-topic-for-blogging categories. A category is only penalised when the SEED itself
+# does not belong to it (searching a sports/gaming seed must not punish its own keywords).
+OFFTOPIC_WORDS={
+    "sports":{"football","soccer","cricket","tennis","basketball","baseball","golf","boxing","ufc","wrestling","olympics","f1","nba","nfl","nhl","ucl","tournament","championship","goalkeeper","striker","racing","marathon"},
+    "gaming":{"game","games","gaming","roblox","minecraft","fortnite","pokemon","gta","playstation","xbox","nintendo","chess","stockfish","gamer"},
+    "entertainment":{"movie","movies","film","films","song","songs","lyrics","celebrity","celebrities","actor","actress","singer","rapper","anime","netflix","meme","memes"},
+    "emergency":{"police","911","ambulance","firefighter","firefighters","arrest","arrested","jail","prison"},
+}
+OFFTOPIC_PHRASES={"world cup":"sports","champions league":"sports","super bowl":"sports","video game":"gaming","video games":"gaming"}
+GEO_WORDS={"india","pakistan","malta","usa","uk","uae","canada","australia","germany","france","italy","spain","portugal","netherlands","belgium","switzerland","austria","ireland","zealand","singapore","malaysia","indonesia","philippines","vietnam","thailand","japan","korea","china","brazil","mexico","argentina","chile","colombia","peru","egypt","nigeria","kenya","morocco","algeria","turkey","iran","iraq","afghanistan","bangladesh","nepal","lanka","dubai","qatar","saudi","kuwait","oman","bahrain","london","paris","york","california","texas","florida","ohio","karachi","lahore","delhi","mumbai","bangalore","hyderabad","chennai","kolkata","pune"}
+
+def difficulty(kw, typ, intent, n_sources=1, seed="", best_rank=None):
+    words=kw.lower().split(); wc=len(words)
+    base={1:88,2:74,3:60,4:48,5:38,6:31,7:26}.get(wc,22)
     d=base
-    if typ=="question": d-=10
-    if typ=="comparison": d-=5
-    if typ=="commercial" and wc<=4: d+=12
+    if best_rank is not None: d+=max(0,4-best_rank)  # top autocomplete slots = most popular = harder
+    seed_words=seed.lower().split(); seed_set=set(seed_words)
+    content=[w for w in words if w not in CONTENT_STOP and w not in seed_set]
+    if len(content)>2: d-=min(6,2*(len(content)-2))  # more specific = less competitive
+    d+=min(8,4*max(0,n_sources-1))  # multi-source = more demand/competition
+    if typ=="question": d-=6
+    if typ=="comparison": d-=8
+    if any(w in COMMERCIAL_MODIFIERS for w in words):
+        d+= 10 if wc<=3 else 6 if wc<=5 else 3
+    if any(w in YEAR_WORDS for w in words): d+=4
     if intent=="Transactional": d+=5
+    if intent=="Navigational": d+=12
+    extra=[w for w in words if w not in seed_set]
+    if len(extra)<=1: d+=14  # head term / seed itself
+    elif len(extra)==2: d+=6
     return max(5,min(95,d))
 
-def opportunity(diff, typ, intent, wc):
-    fit={"Informational":18,"Commercial":12,"Transactional":2,"Navigational":-12}.get(intent,0)
-    score=0.65*(100-diff)+fit+(10 if wc>=4 else 0)+(8 if typ=="question" else 0)
+def relevance(kw, seed, typ, intent, n_sources=1, best_rank=None):
+    low=kw.lower(); words=low.split(); wset=set(words)
+    seed_low=seed.lower(); seed_words=seed_low.split(); seed_set=set(seed_words)
+    score=55
+    if best_rank is not None: score+=max(0,6-best_rank)  # suggestion order reflects real demand
+    if seed_low and seed_low in low: score+=6
+    elif seed_set and seed_set<=wset: score+=3
+    elif seed_set & wset: score-=8
+    else: score-=18
+    score+=min(14,7*max(0,n_sources-1))
+    score+=min(20,5*len(wset & BLOG_FIT_WORDS))
+    if " worth it " in f" {low} ": score+=6
+    if " how to " in f" {low} ": score+=4
+    if wset & YEAR_WORDS: score+=4
+    for_parts=low.split(" for ",1)
+    if len(for_parts)>1:
+        tail=for_parts[1].split()
+        if tail: score+= 8 if tail[0] in AUDIENCE_WORDS else 3
+    score+=min(8,4*len(wset & PRODUCT_WORDS))
+    hit_cats=set()
+    for cat, vocab in OFFTOPIC_WORDS.items():
+        if seed_set & vocab: continue  # seed belongs to this category — not off-topic
+        if wset & vocab: hit_cats.add(cat)
+    for phrase, cat in OFFTOPIC_PHRASES.items():
+        if phrase in low and phrase not in seed_low: hit_cats.add(cat)
+    score-=30*len(hit_cats)
+    if (wset & GEO_WORDS) and not (seed_set & GEO_WORDS): score-=34  # geo-specific promo/localised topic
+    if any(w.isdigit() and w not in YEAR_WORDS for w in words) and any(w in {"year","years","month","months","day","days"} for w in words):
+        score-=18  # giveaway-style phrasing, e.g. '<n> year free ...'
+    if intent=="Navigational": score-=12
+    return max(0,min(100,score))
+
+def opportunity(diff, typ, intent, wc, rel=55):
+    fit={"Informational":10,"Commercial":13,"Transactional":3,"Navigational":-12}.get(intent,0)
+    score=0.5*(100-diff)+fit+(rel-55)*0.6+(4 if wc>=5 else 0)+(2 if wc>=7 else 0)+(6 if typ=="comparison" else 0)
     return max(0,min(100,round(score)))
 
-STOP={"the","a","an","for","and","or","to","of","in","on","with","your","you"}
+CLUSTER_TAXONOMY=["Questions & How-To","Comparisons","Best & Top Picks","Pricing & Plans","Free & Alternatives","Guides & Tutorials","Business & Work","Models & Features","Downloads & Access","Prompts & Use Cases","News & 2026","Other"]
 def cluster_for(kw, seed):
-    low=kw.lower(); words=low.split()
-    if low==seed.lower(): return "Core Topic"
-    if words and words[0] in QUESTION_WORDS: return "Questions & How-To"
-    if " vs " in f" {low} " or "alternative" in words: return "Comparisons"
-    if "free" in words: return "Free"
-    if "best" in words or "top" in words: return "Best / Top Picks"
-    if "2026" in low or "2025" in low: return "Fresh / 2026"
-    if "tutorial" in low or "guide" in low or "checklist" in low or "examples" in low or "tips" in low: return "Guides & Tutorials"
-    if " for " in f" {low} ":
-        tail=low.split(" for ",1)[1].strip()
-        if tail: return "For " + tail.title()
-    seed_words=set(seed.lower().split())
-    extra=[w for w in low.split() if w not in seed_words and w not in STOP]
-    if extra: return extra[0].title()
-    return "Core Topic"
+    low=kw.lower(); words=low.split(); wset=set(words); padded=f" {low} "
+    if any(w in wset for w in ["download","install","login","signup","apk"]) or "sign in" in low or "sign up" in low or any(p in low for p in ["for pc","for windows","for mac","for android","for ios"]):
+        return "Downloads & Access"
+    if any(w in wset for w in ["price","pricing","cost","plan","plans","subscription","membership","billing","discount","coupon","tiers","buy","plus","premium"]) or "worth it" in low or low.rstrip().endswith((" pro"," go")) or " pro " in padded:
+        return "Pricing & Plans"
+    if " vs " in padded or "versus" in wset or "compared" in wset or "difference" in wset:
+        return "Comparisons"
+    if "free" in wset or "alternative" in wset or "alternatives" in wset:
+        return "Free & Alternatives"
+    if any(w in wset for w in ["best","top","review","reviews","recommended"]):
+        return "Best & Top Picks"
+    if any(w in wset for w in ["business","work","job","jobs","resume","marketing","seo","money","productivity","freelancer","freelancers","enterprise","company","sales","career","customers"]):
+        return "Business & Work"
+    if any(w in wset for w in ["prompt","prompts","examples","ideas","templates","template","generator"]):
+        return "Prompts & Use Cases"
+    if any(w in wset for w in ["tutorial","guide","guides","checklist","course","beginners","learn"]) or "how to" in low:
+        return "Guides & Tutorials"
+    if any(w in wset for w in ["model","models","image","images","photo","photos","video","audio","voice","code","coding","version","feature","features","settings","api"]):
+        return "Models & Features"
+    if (wset & YEAR_WORDS) or any(w in wset for w in ["latest","new","update","updates","release","released","news","announced"]):
+        return "News & 2026"
+    if words and words[0] in QUESTION_WORDS:
+        return "Questions & How-To"
+    return "Other"
 
 class ResearchIn(BaseModel):
     seed: str
@@ -145,13 +216,14 @@ async def research(body: ResearchIn):
     queries=build_queries(seed)
     results={}  # normalized -> {keyword, sources set}
     def add(items, source):
-        for it in items:
+        for rank, it in enumerate(items):
             if not isinstance(it,str): continue
             kw=" ".join(it.strip().split())
             if len(kw)<3 or len(kw)>120: continue
             key=kw.lower()
-            if key not in results: results[key]={"keyword":kw,"sources":set()}
+            if key not in results: results[key]={"keyword":kw,"sources":set(),"best_rank":rank}
             results[key]["sources"].add(source)
+            if rank<results[key]["best_rank"]: results[key]["best_rank"]=rank
     async with httpx.AsyncClient(trust_env=False, proxy=PROXY, verify=ssl.create_default_context()) as client:
         tasks=[]
         # Google: all 33 queries; YouTube: first 14; Bing: first 8 (known-empty, graceful) = 55 upstream max
@@ -166,9 +238,11 @@ async def research(body: ResearchIn):
     for key, item in results.items():
         kw=item["keyword"]; wc=len(kw.split())
         typ,intent=classify(kw,seed)
-        diff=difficulty(kw,typ,intent)
-        opp=opportunity(diff,typ,intent,wc)
-        rows.append({"keyword":kw,"sources":sorted(item["sources"]),"type":typ,"intent":intent,"word_count":wc,"difficulty":diff,"opportunity_score":opp,"cluster":cluster_for(kw,seed)})
+        n_sources=len(item["sources"])
+        diff=difficulty(kw,typ,intent,n_sources,seed,item.get("best_rank"))
+        rel=relevance(kw,seed,typ,intent,n_sources,item.get("best_rank"))
+        opp=opportunity(diff,typ,intent,wc,rel)
+        rows.append({"keyword":kw,"sources":sorted(item["sources"]),"type":typ,"intent":intent,"word_count":wc,"difficulty":diff,"opportunity_score":opp,"relevance_score":rel,"cluster":cluster_for(kw,seed)})
     rows.sort(key=lambda r:(-r["opportunity_score"], r["keyword"]))
     clusters=sorted(set(r["cluster"] for r in rows))
     stats={"total":len(rows),"questions":sum(1 for r in rows if r["type"]=="question"),"avg_opportunity":round(sum(r["opportunity_score"] for r in rows)/len(rows),1) if rows else 0,"clusters":len(clusters),"sources_used":sorted(set(s for r in rows for s in r["sources"]))}
