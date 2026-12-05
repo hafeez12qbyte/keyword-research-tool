@@ -4,6 +4,8 @@ const API = import.meta.env.VITE_API_BASE || '/api'
 
 export default function App() {
   const [seed, setSeed] = useState('')
+  const [deep, setDeep] = useState(false)
+  const [trends, setTrends] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [data, setData] = useState(null)
@@ -21,21 +23,24 @@ export default function App() {
   const [briefLoading, setBriefLoading] = useState(false)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
+  useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
   useEffect(() => { localStorage.setItem('kw-saved', JSON.stringify(saved)) }, [saved])
 
-  async function research(e) {
-    e.preventDefault(); setError(''); setBrief(null)
-    const s = seed.trim()
+  async function doResearch(s) {
+    setError(''); setBrief(null)
     if (s.length < 3) { setError('Seed keyword must be at least 3 characters.'); return }
     setLoading(true)
     try {
-      const r = await fetch(`${API}/research`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seed: s }) })
+      const r = await fetch(`${API}/research`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seed: s, deep }) })
       const d = await r.json()
       if (!r.ok) throw new Error(d.detail || 'Search failed')
       setData(d)
     } catch (err) { setError(err.message || 'Search failed — is the backend running?') }
     setLoading(false)
   }
+
+  function research(e) { e.preventDefault(); doResearch(seed.trim()) }
+  function trendClick(t) { setSeed(t.title); doResearch(t.title) }
 
   const rows = useMemo(() => {
     if (!data) return []
@@ -56,8 +61,8 @@ export default function App() {
   function toggleSave(kw) { setSaved(s => s.includes(kw) ? s.filter(x => x !== kw) : [...s, kw]) }
 
   function exportCsv() {
-    const head = 'keyword,sources,type,intent,word_count,difficulty,opportunity_score,relevance_score,cluster\n'
-    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster].map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\n')
+    const head = 'keyword,sources,type,intent,word_count,difficulty,opportunity_score,relevance_score,cluster,covered_by_url\n'
+    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster, r.covered_by ? r.covered_by.url : ''].map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\n')
     const a = document.createElement('a')
     a.href = URL.createObjectURL(new Blob([head + body], { type: 'text/csv' }))
     a.download = 'keywords.csv'; a.click(); URL.revokeObjectURL(a.href)
@@ -90,7 +95,8 @@ export default function App() {
       </tr></thead>
       <tbody>{list.map(r => (
         <tr key={r.keyword}>
-          <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button></td>
+          <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
+            {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
           <td>{r.sources.join(', ')}</td><td>{r.type}</td><td>{r.intent}</td>
           <td>{r.difficulty}</td><td><span className="badge">{r.opportunity_score}</span></td><td>{r.relevance_score}</td><td>{r.cluster}</td>
           <td><button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button></td>
@@ -106,8 +112,15 @@ export default function App() {
       </header>
       <form onSubmit={research} className="searchBar">
         <input value={seed} onChange={e => setSeed(e.target.value)} placeholder="Seed keyword, e.g. ai tools for freelancers" aria-label="Seed keyword" />
+        <label className="deepToggle"><input type="checkbox" checked={deep} onChange={e => setDeep(e.target.checked)} /> Deep expansion (A–Z, slower)</label>
         <button type="submit" disabled={loading}>{loading ? 'Researching…' : 'Research'}</button>
       </form>
+      {trends.length > 0 && <section className="trends">
+        <h2>Trending in the US today</h2>
+        <div className="trendList">{trends.map(t => (
+          <button key={t.title} type="button" className="trend" onClick={() => trendClick(t)}>{t.title}{t.approx_traffic && <span> · {t.approx_traffic} searches</span>}</button>
+        ))}</div>
+      </section>}
       {error && <div className="error" role="alert">{error}</div>}
       {loading && <p className="loading">Fetching suggestions from free sources…</p>}
       {data && <>
@@ -143,9 +156,13 @@ export default function App() {
         <h3>H1</h3><p>{brief.h1}</p>
         <h3>H2 outline</h3><ol>{brief.outline.map(o => <li key={o}>{o}</li>)}</ol>
         <h3>FAQ questions</h3><ul>{brief.faqs.map(f => <li key={f}>{f}</li>)}</ul>
+        {brief.internal_links && brief.internal_links.length > 0 && <>
+          <h3>Internal links — published SoloBiz posts</h3>
+          <ul>{brief.internal_links.map(l => <li key={l.url}><a href={l.url} target="_blank" rel="noreferrer">{l.title}</a></li>)}</ul>
+        </>}
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
-      <footer><p>Data: Google / YouTube / Bing autocomplete (free). Difficulty &amp; opportunity are heuristic estimates, not search volume.</p></footer>
+      <footer><p>Data: Google / YouTube / Bing / DuckDuckGo autocomplete (free) · US daily trends via Google Trends RSS · coverage &amp; internal links from the SoloBiz RSS feed. Difficulty &amp; opportunity are heuristic estimates, not search volume.</p></footer>
     </div>
   )
 }

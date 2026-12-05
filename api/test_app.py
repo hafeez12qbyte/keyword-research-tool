@@ -122,3 +122,121 @@ def test_brief():
     assert r.status_code==200; d=r.json()
     assert len(d["meta_description"])<=155
     assert len(d["titles"])>=3 and 6<=len(d["outline"])<=8 and len(d["faqs"])>=3
+
+# ---------------- v3 tests (all network mocked) ----------------
+import asyncio
+
+class _Resp:
+    def __init__(self, code=200, data=None, text=""):
+        self.status_code=code; self._data=data; self.text=text; self.content=b"x" if text else b""
+    def json(self): return self._data
+class _StubClient:
+    def __init__(self, resp): self._resp=resp
+    async def get(self, url, **kw): return self._resp
+
+SAMPLE_POSTS=[
+    {"title":"ChatGPT vs Claude vs Gemini: Which AI Assistant Should a Small Business Pay For in 2026?",
+     "url":"https://solobizaitools.blogspot.com/2026/12/chatgpt-vs-claude-vs-gemini.html"},
+    {"title":"Best Free AI Tools for Freelancers in 2026 (Tested in Real Work)",
+     "url":"https://solobizaitools.blogspot.com/2026/12/best-free-ai-tools-for-freelancers.html"},
+    {"title":"Best Free CRM Tools for Small Businesses in 2026 (Honest Limits)",
+     "url":"https://solobizaitools.blogspot.com/2026/12/best-free-crm-tools.html"},
+]
+SAMPLE_RSS="""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss"><channel>
+<item><title>ChatGPT vs Claude vs Gemini: Which AI Assistant Should a Small Business Pay For in 2026?</title><link>https://solobizaitools.blogspot.com/2026/12/chatgpt-vs-claude-vs-gemini.html</link></item>
+<item><title>Best Free AI Tools for Freelancers in 2026 (Tested in Real Work)</title><link>https://solobizaitools.blogspot.com/2026/12/best-free-ai-tools-for-freelancers.html</link></item>
+</channel></rss>"""
+SAMPLE_TRENDS_RSS="""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:ht="https://trends.google.com/trending/rss"><channel>
+<item><title>alpha topic</title><ht:approx_traffic>2000+</ht:approx_traffic><link>https://trends.google.com/trending/rss?geo=US</link></item>
+<item><title>beta topic</title><ht:approx_traffic>500+</ht:approx_traffic><link>https://trends.google.com/trending/rss?geo=US</link></item>
+<item><title></title><ht:approx_traffic>100+</ht:approx_traffic><link>x</link></item>
+</channel></rss>"""
+
+def test_v3_ddg_fetch_parse_and_graceful():
+    ok=_StubClient(_Resp(200, ["ai tools", ["ai tools free", "ai tools list"]]))
+    assert asyncio.run(_m.fetch_ddg(ok, "ai tools"))==["ai tools free", "ai tools list"]
+    bad=_StubClient(_Resp(503, None))
+    assert asyncio.run(_m.fetch_ddg(bad, "ai tools"))==[]
+    class _Boom:
+        async def get(self, url, **kw): raise RuntimeError("network down")
+    assert asyncio.run(_m.fetch_ddg(_Boom(), "ai tools"))==[]
+
+def test_v3_sources_include_duckduckgo(monkeypatch):
+    async def fake_check(client, name): return True
+    monkeypatch.setattr(_m, "check_source", fake_check)
+    r=client.get("/api/sources"); assert r.status_code==200
+    names=[s["name"] for s in r.json()["sources"]]
+    assert names==["google","youtube","bing","duckduckgo"], names
+
+def test_v3_deep_flag_and_queries(monkeypatch):
+    assert len(_m.build_queries("ai tools", deep=True))>len(_m.build_queries("ai tools"))
+    assert len(_m.build_queries("ai tools", deep=True))==73
+    assert len(_m.build_queries("ai tools"))==33
+    async def no_google(client, q, ds=None): return []
+    async def no_bing(client, q): return []
+    async def no_ddg(client, q): return []
+    async def no_posts(client): return []
+    monkeypatch.setattr(_m, "fetch_google", no_google)
+    monkeypatch.setattr(_m, "fetch_bing", no_bing)
+    monkeypatch.setattr(_m, "fetch_ddg", no_ddg)
+    monkeypatch.setattr(_m, "get_posts", no_posts)
+    r=client.post("/api/research", json={"seed":"ai tools","deep":True})
+    assert r.status_code==200 and r.json()["deep"] is True
+    r2=client.post("/api/research", json={"seed":"ai tools"})
+    assert r2.status_code==200 and r2.json()["deep"] is False
+
+def test_v3_trends_parse():
+    out=_m.parse_trends(SAMPLE_TRENDS_RSS)
+    assert len(out)==2  # empty-title item skipped
+    assert out[0]=={"title":"alpha topic","approx_traffic":"2000+","link":"https://trends.google.com/trending/rss?geo=US"}
+    assert _m.parse_trends("not xml at all")==[]
+
+def test_v3_trends_endpoint_mocked(monkeypatch):
+    async def fake_trends(client): return _m.parse_trends(SAMPLE_TRENDS_RSS)
+    monkeypatch.setattr(_m, "get_trends", fake_trends)
+    r=client.get("/api/trends"); assert r.status_code==200
+    assert len(r.json()["trends"])==2
+
+def test_v3_covered_match_positive_and_negative():
+    hit=_m.covered_for("chatgpt vs claude vs gemini", SAMPLE_POSTS)
+    assert hit is not None and hit["url"]==SAMPLE_POSTS[0]["url"]
+    hit2=_m.covered_for("ai tools for freelancers", SAMPLE_POSTS)
+    assert hit2 is not None and hit2["url"]==SAMPLE_POSTS[1]["url"]
+    # unrelated / off-topic keywords must NOT match
+    assert _m.covered_for("ai tools for stock trading", SAMPLE_POSTS) is None
+    assert _m.covered_for("best pizza ovens for home", SAMPLE_POSTS) is None
+    assert _m.covered_for("chatgpt", SAMPLE_POSTS) is None  # bare head term: <2 content tokens guard
+    posts=_m.parse_posts(SAMPLE_RSS)
+    assert len(posts)==2 and posts[0]["url"].endswith("chatgpt-vs-claude-vs-gemini.html")
+
+def test_v3_research_covered_by_mocked(monkeypatch):
+    async def fake_google(client, q, ds=None):
+        return ["chatgpt vs claude vs gemini"] if q=="chatgpt" and ds is None else []
+    async def no_other(client, q): return []
+    async def fake_posts(client): return list(SAMPLE_POSTS)
+    monkeypatch.setattr(_m, "fetch_google", fake_google)
+    monkeypatch.setattr(_m, "fetch_bing", no_other)
+    monkeypatch.setattr(_m, "fetch_ddg", no_other)
+    monkeypatch.setattr(_m, "get_posts", fake_posts)
+    r=client.post("/api/research", json={"seed":"chatgpt"})
+    assert r.status_code==200
+    rows={x["keyword"]:x for x in r.json()["keywords"]}
+    row=rows.get("chatgpt vs claude vs gemini")
+    assert row is not None and row["covered_by"] is not None
+    assert row["covered_by"]["url"]==SAMPLE_POSTS[0]["url"]
+    assert r.json()["stats"]["covered"]>=1
+
+def test_v3_brief_internal_links_mocked(monkeypatch):
+    async def fake_posts(client): return list(SAMPLE_POSTS)
+    monkeypatch.setattr(_m, "get_posts", fake_posts)
+    r=client.post("/api/brief", json={"keyword":"chatgpt vs claude vs gemini"})
+    assert r.status_code==200; d=r.json()
+    assert "internal_links" in d and len(d["internal_links"])>=1
+    top=d["internal_links"][0]
+    assert top["url"]==SAMPLE_POSTS[0]["url"] and "ChatGPT vs Claude" in top["title"]
+    for link in d["internal_links"]:
+        assert set(link.keys())=={"title","url"} and link["url"].startswith("https://solobizaitools.blogspot.com/")
+    r2=client.post("/api/brief", json={"keyword":"best pizza ovens for home"})
+    assert r2.json()["internal_links"]==[]

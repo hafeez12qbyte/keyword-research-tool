@@ -4,8 +4,16 @@
 header{background:var(--indigo);color:#fff;border-radius:14px;padding:24px 20px;margin-bottom:18px}
 header h1{margin:0 0 6px;font-size:1.7rem} header p{margin:4px 0;color:#e7e5ff}
 .note{color:var(--amber)!important;font-weight:600}.sources{font-size:.85rem}
-.searchBar{display:flex;gap:10px;margin-bottom:14px}
+.searchBar{display:flex;gap:10px;margin-bottom:14px;align-items:center;flex-wrap:wrap}
 .searchBar input{flex:1;padding:12px;border:1px solid var(--border);border-radius:10px;font-size:1rem;min-width:0}
+.deepToggle{display:flex;align-items:center;gap:6px;font-size:.9rem;color:var(--muted);white-space:nowrap;cursor:pointer}
+.deepToggle input{flex:none;padding:0;width:16px;height:16px}
+.trends{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 16px;margin-bottom:14px}
+.trends h2{color:var(--indigo);font-size:1.05rem;margin:0 0 10px}
+.trendList{display:flex;flex-wrap:wrap;gap:8px}
+.trend{background:#efedfb;color:var(--indigo);padding:7px 12px;font-size:.88rem;border-radius:999px}
+.trend span{color:var(--muted)}
+.covered{display:inline-block;background:var(--indigo);color:#fff;font-size:.72rem;font-weight:700;border-radius:999px;padding:2px 8px;margin-left:8px;text-decoration:none;vertical-align:middle}
 button{background:var(--indigo);color:#fff;border:none;border-radius:10px;padding:12px 18px;cursor:pointer;font-size:.95rem}
 button:hover{opacity:.92} button:disabled{opacity:.6}
 .error{background:#fdecec;color:#8b1a1a;border:1px solid #f3b8b8;padding:12px;border-radius:10px;margin-bottom:12px}
