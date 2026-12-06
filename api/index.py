@@ -15,7 +15,7 @@ v4 additions (2026-12-06):
  - Two new autocomplete sources on the same bounded expansion subset (first 8 queries): Amazon completion API (modern /api/2017/suggestions shape — verified live 200 from the build VM; per-country marketplace id) and Wikipedia opensearch (verified live 200). Research upstream budget: 79 calls max normal, 119 deep.
  - Country selection on /api/research and /api/bulk: country in {US, GB, PK, IN, AE, CA, AU} (unknown -> US), mapped per source (Google/YouTube hl+gl, Bing mkt, DuckDuckGo kl, Amazon marketplace + locale; Wikipedia stays en).
  - POST /api/serp: live SERP difficulty from the REAL top-10 results (Bing HTML first, DuckDuckGo HTML fallback; 8s timeout, 1MB cap, 15-min cache, 20/min rate limit). serp_difficulty 0-100 = clamp(25 + 5.5*big_domain_count + 3.0*title_match_count + 2.0*distinct_domains - 1.5*duplicate_domains, 5, 95) — big domains are a curated ~60-domain authority set shipped in code (BIG_AUTHORITY_DOMAINS). result_count is returned only when the engine page itself prints it, else null. Fetch failure -> 200 {"available": false} (fail soft).
- - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft).
+ - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). Hotfix: the whole flow has a hard 12s total budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s, no retries) — from some IPs (Vercel's included) Trends stalls instead of failing, so if explore has not returned within the budget the widgetdata call is never started; unavailable results are cached 5 min so repeat clicks don't each burn the full budget.
  - POST /api/bulk: light analysis of up to 50 user-supplied keywords (6/min rate limit): variant/question counts from <=6 Google Suggest calls per keyword, heuristics computed against each keyword itself, covered_by from the SoloBiz index.
 """
 import asyncio, base64, html as html_lib, json, os, re, ssl, time
@@ -710,8 +710,21 @@ async def serp(body: SerpIn):
 # volume. Uses the public explore -> widgetdata/multiline flow with the same
 # client. Google rate-limits (429) datacenter IPs frequently: every failure
 # path returns per-keyword {"available": false} with HTTP 200 (fail soft).
+# HARD TIME BUDGET: from some IPs the Trends endpoints stall instead of
+# failing, so the whole explore -> widgetdata flow must finish within
+# INTEREST_DEADLINE seconds or it is abandoned (available: false). Each call
+# also gets a tight httpx timeout (connect 3s / read 5s), there are no
+# retries, and asyncio.wait_for enforces the remaining budget even if the
+# transport ignores its timeout. Failures are cached briefly
+# (INTEREST_FAIL_CACHE_TTL) so repeat clicks don't each burn a full budget.
 INTEREST_CACHE_TTL=1800.0
+INTEREST_FAIL_CACHE_TTL=300.0
+INTEREST_DEADLINE=12.0  # total seconds for explore + widgetdata; tests monkeypatch this small
 _interest_cache={}
+
+def _interest_call_timeout(remaining):
+    return httpx.Timeout(connect=min(3.0, remaining), read=min(5.0, remaining),
+                         write=min(3.0, remaining), pool=min(3.0, remaining))
 
 def parse_trends_series(text):
     if not text: return None
@@ -734,9 +747,12 @@ def _interest_stats(values):
     return {"latest":values[-1],"average":round(sum(values)/n,1),"direction":direction,"series":values}
 
 async def fetch_interest(client, keywords, geo):
+    deadline=time.monotonic()+INTEREST_DEADLINE
     req={"comparisonItem":[{"keyword":k,"geo":geo,"time":"today 12-m"} for k in keywords],"category":0,"property":""}
     try:
-        r=await client.get("https://trends.google.com/trends/api/explore", params={"hl":"en-US","tz":"0","req":json.dumps(req)}, headers=BROWSER_UA, timeout=12.0)
+        remaining=deadline-time.monotonic()
+        if remaining<=0.05: return None
+        r=await asyncio.wait_for(client.get("https://trends.google.com/trends/api/explore", params={"hl":"en-US","tz":"0","req":json.dumps(req)}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining)), timeout=remaining)
         if r.status_code!=200: return None
         start=r.text.find("{")
         if start<0: return None
@@ -748,7 +764,9 @@ async def fetch_interest(client, keywords, geo):
         if w.get("id")=="TIMESERIES": widget=w; break
     if not widget: return None
     try:
-        r=await client.get("https://trends.google.com/trends/api/widgetdata/multiline", params={"hl":"en-US","tz":"0","req":json.dumps(widget.get("request") or {}),"token":widget.get("token","")}, headers=BROWSER_UA, timeout=12.0)
+        remaining=deadline-time.monotonic()
+        if remaining<=0.05: return None  # explore ate the budget — never start widgetdata
+        r=await asyncio.wait_for(client.get("https://trends.google.com/trends/api/widgetdata/multiline", params={"hl":"en-US","tz":"0","req":json.dumps(widget.get("request") or {}),"token":widget.get("token","")}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining)), timeout=remaining)
         if r.status_code!=200: return None
         matrix=parse_trends_series(r.text)
     except Exception:
@@ -777,7 +795,7 @@ async def interest(body: InterestIn):
     cfg=country_cfg(body.country); geo=cfg["trends_geo"]
     key=(geo, tuple(k.lower() for k in kws)); now=time.time()
     cached=_interest_cache.get(key)
-    if cached and now-cached["at"]<INTEREST_CACHE_TTL: return cached["data"]
+    if cached and now-cached["at"]<cached.get("ttl", INTEREST_CACHE_TTL): return cached["data"]
     async with _new_client() as client:
         stats=await fetch_interest(client, kws, geo)
     results={}
@@ -786,7 +804,9 @@ async def interest(body: InterestIn):
         results[kw]=dict({"available":True}, **s) if s else {"available":False}
     data={"keywords":kws,"geo":geo,"results":results,"available":bool(stats),
           "note":"Relative interest 0-100 from Google Trends (last 12 months) — NOT search volume."}
-    if stats: _interest_cache[key]={"at":now,"data":data}
+    # Cache successes for the full TTL and failures briefly, so a stalled
+    # Trends upstream is not re-burned on every click.
+    _interest_cache[key]={"at":now,"data":data,"ttl":INTEREST_CACHE_TTL if stats else INTEREST_FAIL_CACHE_TTL}
     return data
 
 # ================= v4: bulk keyword analysis =================

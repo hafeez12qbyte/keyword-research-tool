@@ -445,6 +445,38 @@ def test_v4_interest_fail_soft_429(monkeypatch):
     assert client.post("/api/interest", json={"keywords":["a","b","c","d","e","f"]}).status_code in (400,422)
     assert client.post("/api/interest", json={"keywords":[]}).status_code in (400,422)
 
+def test_v4_interest_hanging_transport_fails_fast(monkeypatch):
+    # Simulates the live Vercel hang: the Trends transport stalls instead of
+    # answering. With a small monkeypatched deadline the flow must abandon the
+    # explore call, never start widgetdata, and still return available:false
+    # fast; the failure is then cached briefly so a repeat click burns no
+    # second upstream call.
+    import time as _time
+    calls=[]
+    class _Hang:
+        async def get(self, url, **kw):
+            calls.append(url)
+            await asyncio.sleep(30)
+    class _HangClient:
+        async def __aenter__(self): return _Hang()
+        async def __aexit__(self, *a): return False
+    monkeypatch.setattr(_m, "INTEREST_DEADLINE", 0.3)
+    monkeypatch.setattr(_m, "_new_client", lambda: _HangClient())
+    _m._interest_cache.clear(); _m._rl_hits.clear()
+    t0=_time.monotonic()
+    r=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
+    elapsed=_time.monotonic()-t0
+    assert r.status_code==200 and r.json()["available"] is False
+    assert r.json()["results"]["hanging kw one"]=={"available":False}
+    assert elapsed<5, elapsed
+    assert len(calls)==1, calls  # explore only — widgetdata never started
+    t0=_time.monotonic()
+    r2=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
+    assert r2.status_code==200 and r2.json()["available"] is False
+    assert _time.monotonic()-t0<2  # served from the brief failure cache
+    assert len(calls)==1, calls  # no second upstream burn
+    _m._rl_hits.clear()
+
 def test_v4_country_mapping():
     assert _m.country_code("XX")=="US"
     assert _m.country_code("gb")=="GB"
