@@ -15,7 +15,7 @@ v4 additions (2026-12-06):
  - Two new autocomplete sources on the same bounded expansion subset (first 8 queries): Amazon completion API (modern /api/2017/suggestions shape — verified live 200 from the build VM; per-country marketplace id) and Wikipedia opensearch (verified live 200). Research upstream budget: 79 calls max normal, 119 deep.
  - Country selection on /api/research and /api/bulk: country in {US, GB, PK, IN, AE, CA, AU} (unknown -> US), mapped per source (Google/YouTube hl+gl, Bing mkt, DuckDuckGo kl, Amazon marketplace + locale; Wikipedia stays en).
  - POST /api/serp: live SERP difficulty from the REAL top-10 results (Bing HTML first, DuckDuckGo HTML fallback; 8s timeout, 1MB cap, 15-min cache, 20/min rate limit). serp_difficulty 0-100 = clamp(25 + 5.5*big_domain_count + 3.0*title_match_count + 2.0*distinct_domains - 1.5*duplicate_domains, 5, 95) — big domains are a curated ~60-domain authority set shipped in code (BIG_AUTHORITY_DOMAINS). result_count is returned only when the engine page itself prints it, else null. Fetch failure -> 200 {"available": false} (fail soft).
- - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). HARD DEADLINE, THREAD-ISOLATED: the whole sync flow runs in a worker thread (asyncio.to_thread) under a 12s budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s inside the thread, no retries). From some IPs (Vercel's included) Trends stalls inside the transport instead of failing, and an in-loop asyncio.wait_for around the async client did NOT return there — the deadline was only ever a cooperative request to the same event loop/transport that was stuck. The endpoint now awaits the thread with wait_for: at the deadline it returns {"available": false} whether or not the thread ever finishes (a stuck thread is abandoned, its result discarded); unavailable results are cached 5 min so repeat clicks don't each burn the full budget.
+ - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). HARD DEADLINE, THREAD-ISOLATED: the whole sync flow runs in a worker thread (asyncio.to_thread) under a 12s budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s inside the thread, no retries). From some IPs (Vercel's included) Trends stalls inside the transport instead of failing, and an in-loop asyncio.wait_for around the async client did NOT return there — the deadline was only ever a cooperative request to the same event loop/transport that was stuck. The endpoint now awaits the thread with wait_for: at the deadline it returns {"available": false} whether or not the thread ever finishes (a stuck thread is abandoned, its result discarded); unavailable results are cached 5 min so repeat clicks don't each burn the full budget. HOSTED SHORT-CIRCUIT (added after conclusive live evidence): on Vercel the endpoint never runs that flow at all — POST /api/interest never responded there (30s/45s/75s probes, even for an invalid body, while GET on the same route answered in 0.5s), under BOTH timeout architectures, so Trends' explore/widgetdata endpoints tarpit Vercel's egress in a phase no in-app timeout survives on that runtime. When _on_vercel() is true the endpoint returns HTTP 200 immediately — every keyword {"available": false} plus note "interest unavailable on hosted deployment" — with NO network call and NO thread; the thread-isolated flow runs only when self-hosted/local, where it works.
  - POST /api/bulk: light analysis of up to 50 user-supplied keywords (6/min rate limit): variant/question counts from <=6 Google Suggest calls per keyword, heuristics computed against each keyword itself, covered_by from the SoloBiz index.
 """
 import asyncio, base64, html as html_lib, json, os, re, ssl, time
@@ -727,6 +727,12 @@ async def serp(body: SerpIn):
 # fails fast and the widgetdata call is never started on an empty budget.
 # Failures are cached briefly (INTEREST_FAIL_CACHE_TTL) so repeat clicks
 # don't each burn a full budget.
+# HOSTED SHORT-CIRCUIT: none of this runs on Vercel — see _on_vercel() and
+# the endpoint. Conclusive live evidence showed POST /api/interest never
+# responding there under either timeout architecture (Trends tarpits
+# Vercel's egress in a phase no in-app timeout survives on that runtime),
+# so hosted deployments answer unavailable immediately with no upstream
+# call at all; this flow is for self-hosted/local runs, where it works.
 INTEREST_CACHE_TTL=1800.0
 INTEREST_FAIL_CACHE_TTL=300.0
 INTEREST_DEADLINE=12.0  # total seconds for explore + widgetdata; tests monkeypatch this small
@@ -800,6 +806,12 @@ def _fetch_interest_sync(keywords, geo):
         if stats: out[kw]=stats
     return out or None
 
+def _on_vercel():
+    # Vercel sets VERCEL=1 in every function environment (VERCEL_ENV is set
+    # too). Read at call time, not import time, so tests can monkeypatch
+    # either this helper or the environment itself.
+    return bool(os.environ.get("VERCEL") or os.environ.get("VERCEL_ENV"))
+
 async def fetch_interest(keywords, geo):
     # Thread isolation is the actual deadline enforcement: wait_for awaits a
     # future backed by a worker thread, and on timeout it returns WITHOUT
@@ -827,6 +839,17 @@ async def interest(body: InterestIn):
     if not kws: raise HTTPException(status_code=400, detail="Give at least one keyword (3-100 characters).")
     if len(kws)>5: raise HTTPException(status_code=400, detail="Compare at most 5 keywords at a time.")
     cfg=country_cfg(body.country); geo=cfg["trends_geo"]
+    if _on_vercel():
+        # Hosted deployments never reach Trends: its explore/widgetdata
+        # endpoints tarpit Vercel's egress in a phase no in-app timeout
+        # survived there live (two architectures — in-loop deadlines, then
+        # worker-thread isolation — both left POST /api/interest hanging
+        # while every other endpoint answered). Answer immediately: no
+        # network call, no thread, nothing cached. The frontend already
+        # renders available:false quietly; the live flow below still runs
+        # when self-hosted/local.
+        return {"keywords":kws,"geo":geo,"results":{kw:{"available":False} for kw in kws},"available":False,
+                "note":"interest unavailable on hosted deployment"}
     key=(geo, tuple(k.lower() for k in kws)); now=time.time()
     cached=_interest_cache.get(key)
     if cached and now-cached["at"]<cached.get("ttl", INTEREST_CACHE_TTL): return cached["data"]

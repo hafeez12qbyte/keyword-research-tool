@@ -542,6 +542,64 @@ def test_v4_interest_blackhole_real_transport(monkeypatch):
     finally:
         stop.set(); srv.close(); _m._rl_hits.clear()
 
+def test_v4_on_vercel_env_detection(monkeypatch):
+    # The helper reads the environment live: Vercel sets VERCEL=1 (and
+    # VERCEL_ENV) in every function environment; a plain local run has
+    # neither and must read as not-on-Vercel.
+    monkeypatch.delenv("VERCEL", raising=False); monkeypatch.delenv("VERCEL_ENV", raising=False)
+    assert _m._on_vercel() is False
+    monkeypatch.setenv("VERCEL", "1")
+    assert _m._on_vercel() is True
+    monkeypatch.delenv("VERCEL"); monkeypatch.setenv("VERCEL_ENV", "production")
+    assert _m._on_vercel() is True
+
+def test_v4_interest_vercel_short_circuit(monkeypatch):
+    # On Vercel the endpoint answers instantly with ZERO upstream calls:
+    # Trends' data endpoints tarpit Vercel's egress in a phase no in-app
+    # timeout survived live (POST never responded there under either
+    # timeout architecture). Both layers of the live flow are tripwired —
+    # any call records itself, and the async wrapper also raises, which
+    # would surface as a 500 instead of the expected clean 200.
+    import time as _time
+    calls=[]
+    def tripwire_sync(*a, **kw):
+        calls.append("sync"); raise AssertionError("upstream flow called on Vercel")
+    async def tripwire_async(*a, **kw):
+        calls.append("async"); raise AssertionError("upstream flow called on Vercel")
+    monkeypatch.setattr(_m, "_fetch_interest_sync", tripwire_sync)
+    monkeypatch.setattr(_m, "fetch_interest", tripwire_async)
+    monkeypatch.setattr(_m, "_on_vercel", lambda: True)
+    _m._interest_cache.clear(); _m._rl_hits.clear()
+    t0=_time.monotonic()
+    r=client.post("/api/interest", json={"keywords":["vercel kw one","vercel kw two"]})
+    elapsed=_time.monotonic()-t0
+    assert r.status_code==200
+    assert elapsed<2, elapsed  # instant — no thread, no network, no deadline wait
+    d=r.json(); assert d["available"] is False
+    assert d["results"]=={"vercel kw one":{"available":False},"vercel kw two":{"available":False}}
+    assert d["note"]=="interest unavailable on hosted deployment"
+    assert calls==[], calls  # the live flow was never touched
+    _m._rl_hits.clear()
+
+def test_v4_interest_off_vercel_uses_live_flow(monkeypatch):
+    # Off Vercel (local/self-hosted) the endpoint keeps the existing
+    # thread-isolated behaviour: fetch_interest is invoked with the
+    # requested keywords + geo and its stats flow into the response.
+    called={}
+    async def fake_interest(kws, geo):
+        called["kws"]=kws; called["geo"]=geo
+        return {kws[0]:{"latest":42,"average":30.0,"direction":"rising","series":[10,42]}}
+    monkeypatch.setattr(_m, "_on_vercel", lambda: False)
+    monkeypatch.setattr(_m, "fetch_interest", fake_interest)
+    _m._interest_cache.clear(); _m._rl_hits.clear()
+    r=client.post("/api/interest", json={"keywords":["local kw"]})
+    assert r.status_code==200
+    d=r.json(); assert d["available"] is True
+    assert d["results"]["local kw"]["latest"]==42
+    assert d["results"]["local kw"]["direction"]=="rising"
+    assert called["kws"]==["local kw"] and called["geo"]=="US"
+    _m._rl_hits.clear()
+
 def test_v4_country_mapping():
     assert _m.country_code("XX")=="US"
     assert _m.country_code("gb")=="GB"
