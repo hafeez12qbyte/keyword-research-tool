@@ -168,15 +168,16 @@ def test_v3_sources_include_duckduckgo(monkeypatch):
     monkeypatch.setattr(_m, "check_source", fake_check)
     r=client.get("/api/sources"); assert r.status_code==200
     names=[s["name"] for s in r.json()["sources"]]
-    assert names==["google","youtube","bing","duckduckgo"], names
+    # v4: amazon + wikipedia joined the original four (incl. duckduckgo).
+    assert names==["google","youtube","bing","duckduckgo","amazon","wikipedia"], names
 
 def test_v3_deep_flag_and_queries(monkeypatch):
     assert len(_m.build_queries("ai tools", deep=True))>len(_m.build_queries("ai tools"))
     assert len(_m.build_queries("ai tools", deep=True))==73
     assert len(_m.build_queries("ai tools"))==33
-    async def no_google(client, q, ds=None): return []
-    async def no_bing(client, q): return []
-    async def no_ddg(client, q): return []
+    async def no_google(client, q, ds=None, **kw): return []
+    async def no_bing(client, q, **kw): return []
+    async def no_ddg(client, q, **kw): return []
     async def no_posts(client): return []
     monkeypatch.setattr(_m, "fetch_google", no_google)
     monkeypatch.setattr(_m, "fetch_bing", no_bing)
@@ -212,9 +213,9 @@ def test_v3_covered_match_positive_and_negative():
     assert len(posts)==2 and posts[0]["url"].endswith("chatgpt-vs-claude-vs-gemini.html")
 
 def test_v3_research_covered_by_mocked(monkeypatch):
-    async def fake_google(client, q, ds=None):
+    async def fake_google(client, q, ds=None, **kw):
         return ["chatgpt vs claude vs gemini"] if q=="chatgpt" and ds is None else []
-    async def no_other(client, q): return []
+    async def no_other(client, q, **kw): return []
     async def fake_posts(client): return list(SAMPLE_POSTS)
     monkeypatch.setattr(_m, "fetch_google", fake_google)
     monkeypatch.setattr(_m, "fetch_bing", no_other)
@@ -298,8 +299,8 @@ def test_sec_oversized_inputs():
     assert big.status_code==413, big.status_code
 
 def test_sec_rate_limit_429(monkeypatch):
-    async def no_google(client, q, ds=None): return []
-    async def no_other(client, q): return []
+    async def no_google(client, q, ds=None, **kw): return []
+    async def no_other(client, q, **kw): return []
     async def no_posts(client): return []
     monkeypatch.setattr(_m, "fetch_google", no_google)
     monkeypatch.setattr(_m, "fetch_bing", no_other)
@@ -323,3 +324,187 @@ def test_sec_generic_error_shape():
     assert "traceback" not in body and "exception" not in body
     r2=client.get("/api/does-not-exist")
     assert r2.status_code==404 and "traceback" not in r2.text.lower()
+
+# ---------------- v4 tests (all network mocked) ----------------
+import base64 as _b64
+
+def _bing_url(real):
+    return "https://www.bing.com/ck/a?!&&p=xx&u=a1" + _b64.urlsafe_b64encode(real.encode()).decode().rstrip("=")
+
+def _bing_fixture(pairs, count_text=None):
+    blocks=""
+    for title, url in pairs:
+        blocks += ('<li class="b_algo" data-id iid="SERP.1"><h2><a target="_blank" href="'
+                   + _bing_url(url) + '">' + title + '</a></h2>'
+                   '<div class="b_caption"><p>snippet</p></div></li>')
+    cnt = f'<span class="sb_count">{count_text}</span>' if count_text else ""
+    return f"<html><body>{cnt}<ol id='b_results'>{blocks}</ol></body></html>"
+
+BIG_FIXTURE=_bing_fixture([
+    ("AI Tools - Wikipedia", "https://en.wikipedia.org/wiki/AI_tools"),
+    ("AI Tools - YouTube", "https://www.youtube.com/results?search_query=ai+tools"),
+    ("Best AI Tools | Amazon.com", "https://www.amazon.com/s?k=ai+tools"),
+    ("AI tools discussion - Reddit", "https://www.reddit.com/r/ai_tools"),
+    ("AI Tools Guide - Forbes", "https://www.forbes.com/ai-tools"),
+    ("AI Tools - Quora", "https://www.quora.com/topic/AI-Tools"),
+    ("AI tools | Microsoft", "https://www.microsoft.com/en-us/ai/tools"),
+    ("AI Tools - LinkedIn", "https://www.linkedin.com/pulse/ai-tools"),
+    ("AI Tools News - BBC", "https://www.bbc.com/news/ai-tools"),
+    ("AI Tools - Wikipedia mirror", "https://en.wikipedia.org/wiki/Artificial_intelligence"),
+], count_text="234,000 results")
+WEAK_FIXTURE=_bing_fixture([
+    ("my weekend project notes", "https://tinysite-one.example.com/notes"),
+    ("random thoughts", "https://smallblog-two.example.org/post/3"),
+    ("a page about stuff", "https://quiet-corner.example.net/a"),
+    ("untitled document", "https://old-forum.example.com/thread/9"),
+    ("misc links", "https://tinywiki.example.org/links"),
+])
+DDG_FIXTURE="""<html><body><div class="results">
+<div class="result"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample-blog.com%2Fai-tools-guide&amp;rut=abc">AI Tools Guide for Beginners</a></h2></div>
+<div class="result"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FAI_tools&amp;rut=def">AI Tools - Wikipedia</a></h2></div>
+</div></body></html>"""
+
+def test_v4_serp_bing_parse_and_difficulty_bands():
+    results,count=_m.parse_bing_serp(BIG_FIXTURE)
+    assert len(results)==10 and count==234000
+    assert results[0]["domain"]=="en.wikipedia.org" and results[0]["position"]==1
+    assert results[0]["url"].startswith("https://en.wikipedia.org/")
+    big,tm,distinct=_m.serp_signals(results,"ai tools")
+    assert big>=8 and tm>=5
+    d_big=_m.serp_difficulty(results,"ai tools")
+    weak,_=_m.parse_bing_serp(WEAK_FIXTURE)
+    assert len(weak)==5
+    d_weak=_m.serp_difficulty(weak,"ai tools")
+    assert d_big is not None and d_weak is not None
+    assert d_big>=75, d_big
+    assert d_weak<=45, d_weak
+    assert d_big>d_weak+25
+
+def test_v4_serp_ddg_parse():
+    results,count=_m.parse_ddg_serp(DDG_FIXTURE)
+    assert count is None
+    assert len(results)==2
+    assert results[0]["domain"]=="example-blog.com" and results[0]["url"]=="https://example-blog.com/ai-tools-guide"
+    assert results[1]["domain"]=="en.wikipedia.org"
+    # subdomain of a big-authority domain still counts as big in the signals
+    big,_,_=_m.serp_signals(results, "ai tools")
+    assert big==1
+
+def test_v4_serp_fail_soft_and_endpoint(monkeypatch):
+    class _FailResp:
+        status_code=503; content=b""; text=""
+    class _FailClient:
+        async def get(self, url, **kw): return _FailResp()
+    out=asyncio.run(_m.fetch_serp(_FailClient(), "ai tools"))
+    assert out["available"] is False and "reason" in out
+    async def fake_serp(client, kw):
+        return {"keyword":kw,"available":True,"engine":"bing","results":[],"result_count":None,
+                "big_domain_count":0,"title_match_count":0,"serp_difficulty":40,"note":"x"}
+    monkeypatch.setattr(_m, "fetch_serp", fake_serp)
+    _m._serp_cache.clear()
+    r=client.post("/api/serp", json={"keyword":"ai tools"})
+    assert r.status_code==200 and r.json()["available"] is True
+    assert client.post("/api/serp", json={"keyword":"ab"}).status_code in (400,422)
+    assert client.post("/api/serp", json={"keyword":"a"*101}).status_code in (400,422)
+
+def test_v4_serp_rate_limit(monkeypatch):
+    async def fake_serp(client, kw):
+        return {"keyword":kw,"available":False,"reason":"mocked"}
+    monkeypatch.setattr(_m, "fetch_serp", fake_serp)
+    _m._rl_hits.clear(); _m._serp_cache.clear()
+    hdr={"X-Forwarded-For":"203.0.113.77"}
+    codes=[client.post("/api/serp", json={"keyword":"ai tools"}, headers=hdr).status_code for _ in range(21)]
+    assert codes[:20]==[200]*20, codes
+    assert codes[20]==429, codes
+    _m._rl_hits.clear()
+
+def test_v4_interest_parse_and_stats():
+    payload=")]}',\n" + '{"default":{"timelineData":[{"value":[10,20]},{"value":[50,40]},{"value":[90,60]}]}}'
+    matrix=_m.parse_trends_series(payload)
+    assert matrix==[[10,20],[50,40],[90,60]]
+    stats=_m._interest_stats([10,50,90])
+    assert stats["latest"]==90 and stats["direction"]=="rising" and stats["average"]==50.0
+    assert _m._interest_stats([90,50,10])["direction"]=="falling"
+    assert _m._interest_stats([50,52,49])["direction"]=="flat"
+    assert _m.parse_trends_series("not json")==None
+    assert _m.parse_trends_series("")==None
+
+def test_v4_interest_fail_soft_429(monkeypatch):
+    class _R429:
+        status_code=429; text="Too Many Requests"; content=b"x"
+    class _C429:
+        async def get(self, url, **kw): return _R429()
+    assert asyncio.run(_m.fetch_interest(_C429(), ["ai tools"], "US")) is None
+    async def no_interest(client, kws, geo): return None
+    monkeypatch.setattr(_m, "fetch_interest", no_interest)
+    _m._interest_cache.clear()
+    r=client.post("/api/interest", json={"keywords":["ai tools","chatgpt"]})
+    assert r.status_code==200
+    d=r.json(); assert d["available"] is False
+    assert d["results"]["ai tools"]=={"available":False}
+    assert client.post("/api/interest", json={"keywords":["a","b","c","d","e","f"]}).status_code in (400,422)
+    assert client.post("/api/interest", json={"keywords":[]}).status_code in (400,422)
+
+def test_v4_country_mapping():
+    assert _m.country_code("XX")=="US"
+    assert _m.country_code("gb")=="GB"
+    assert _m.country_code(None)=="US"
+    us=_m.country_cfg("US"); gb=_m.country_cfg("GB"); pk=_m.country_cfg("PK"); xx=_m.country_cfg("nonsense")
+    assert us["bing_mkt"]=="en-US" and us["ddg_kl"]=="us-en" and us["gl"]=="us"
+    assert gb["bing_mkt"]=="en-GB" and gb["ddg_kl"]=="uk-en" and gb["amazon_mid"]=="A1F83G8C2ARO7P"
+    assert pk["bing_mkt"]=="en-PK" and pk["amazon_mid"]==us["amazon_mid"]  # PK falls back to .com
+    assert xx==us
+    assert set(_m.COUNTRIES)=={"US","GB","PK","IN","AE","CA","AU"}
+
+def test_v4_amazon_wikipedia_parsers():
+    amz={"alias":"aps","prefix":"ai tools","suggestions":[{"value":"ai tools","type":"KEYWORD"},{"value":"ai tools for work","type":"KEYWORD"},{"bad":1},"junk"]}
+    assert _m.parse_amazon(amz)==["ai tools","ai tools for work"]
+    assert _m.parse_amazon(None)==[] and _m.parse_amazon({})==[]
+    wiki=["ai tools",["AI boom","Ai tool"],[],[]]
+    assert _m.parse_wikipedia(wiki)==["AI boom","Ai tool"]
+    assert _m.parse_wikipedia(["x"])==[] and _m.parse_wikipedia(None)==[]
+
+def test_v4_amazon_wikipedia_fetch_mocked():
+    ok=_StubClient(_Resp(200, {"suggestions":[{"value":"ai tools for work"}]}))
+    assert asyncio.run(_m.fetch_amazon(ok, "ai tools"))==["ai tools for work"]
+    okw=_StubClient(_Resp(200, ["ai tools", ["AI boom","Ai tool"], [], []]))
+    assert asyncio.run(_m.fetch_wikipedia(okw, "ai tools"))==["AI boom","Ai tool"]
+    bad=_StubClient(_Resp(503, None))
+    assert asyncio.run(_m.fetch_amazon(bad, "ai tools"))==[]
+    assert asyncio.run(_m.fetch_wikipedia(bad, "ai tools"))==[]
+
+def test_v4_bulk_caps_and_dedupe(monkeypatch):
+    async def fake_google(client, q, ds=None, cfg=None):
+        return [q+" ideas", "how "+q+" works"] if ds is None else []
+    async def no_posts(client): return []
+    monkeypatch.setattr(_m, "fetch_google", fake_google)
+    monkeypatch.setattr(_m, "get_posts", no_posts)
+    too_many=[f"keyword number {i}" for i in range(51)]
+    assert client.post("/api/bulk", json={"keywords":too_many}).status_code in (400,422)
+    assert client.post("/api/bulk", json={"keywords":[]}).status_code in (400,422)
+    assert client.post("/api/bulk", json={"keywords":["a"*101]}).status_code in (400,422)
+    r=client.post("/api/bulk", json={"keywords":["Ai Tools","ai tools","AI TOOLS ","  ","chatgpt"]})
+    assert r.status_code==200
+    d=r.json(); assert d["stats"]["total"]==2
+    kws={x["keyword"] for x in d["keywords"]}
+    assert kws=={"Ai Tools","chatgpt"}
+    row=[x for x in d["keywords"] if x["keyword"]=="Ai Tools"][0]
+    assert row["variant_count"]>=1 and "question_count" in row and "covered_by" in row
+    assert 0<=row["difficulty"]<=100 and row["cluster"] in _m.CLUSTER_TAXONOMY
+
+def test_v4_research_country_echo(monkeypatch):
+    async def no_google(client, q, ds=None, cfg=None): return []
+    async def no_other(client, q, cfg=None): return []
+    async def no_amz(client, q, cfg=None): return []
+    async def no_wiki(client, q): return []
+    async def no_posts(client): return []
+    monkeypatch.setattr(_m, "fetch_google", no_google)
+    monkeypatch.setattr(_m, "fetch_bing", no_other)
+    monkeypatch.setattr(_m, "fetch_ddg", no_other)
+    monkeypatch.setattr(_m, "fetch_amazon", no_amz)
+    monkeypatch.setattr(_m, "fetch_wikipedia", no_wiki)
+    monkeypatch.setattr(_m, "get_posts", no_posts)
+    r=client.post("/api/research", json={"seed":"ai tools","country":"PK"})
+    assert r.status_code==200 and r.json()["country"]=="PK"
+    r2=client.post("/api/research", json={"seed":"ai tools","country":"ZZ"})
+    assert r2.status_code==200 and r2.json()["country"]=="US"

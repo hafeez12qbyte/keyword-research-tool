@@ -1,10 +1,37 @@
 import { useEffect, useMemo, useState } from 'react'
 
 const API = import.meta.env.VITE_API_BASE || '/api'
+const COUNTRIES = [
+  ['US', 'United States'], ['GB', 'United Kingdom'], ['PK', 'Pakistan'], ['IN', 'India'],
+  ['AE', 'UAE'], ['CA', 'Canada'], ['AU', 'Australia'],
+]
+
+function Sparkline({ values }) {
+  if (!values || values.length < 2) return null
+  const w = 168, h = 38
+  const step = w / (values.length - 1)
+  const pts = values.map((v, i) => `${(i * step).toFixed(1)},${(h - 3 - (Math.max(0, Math.min(100, v)) / 100) * (h - 6)).toFixed(1)}`).join(' ')
+  return (
+    <svg className="spark" width={w} height={h} viewBox={`0 0 ${w} ${h}`} role="img" aria-label="Google Trends interest sparkline">
+      <polyline points={pts} fill="none" stroke="#fbbf24" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+    </svg>
+  )
+}
+
+function Bar({ value, tone }) {
+  return (
+    <span className="barWrap">
+      <span className={`bar ${tone || ''}`}><span style={{ width: `${Math.max(0, Math.min(100, value))}%` }} /></span>
+      <span className="barVal">{value}</span>
+    </span>
+  )
+}
 
 export default function App() {
+  const [mode, setMode] = useState('research')
   const [seed, setSeed] = useState('')
   const [deep, setDeep] = useState(false)
+  const [country, setCountry] = useState(() => { try { return localStorage.getItem('kw-country') || 'US' } catch { return 'US' } })
   const [trends, setTrends] = useState([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
@@ -13,6 +40,7 @@ export default function App() {
   const [text, setText] = useState('')
   const [intent, setIntent] = useState('All')
   const [type, setType] = useState('All')
+  const [sourceFilter, setSourceFilter] = useState('All')
   const [minOpp, setMinOpp] = useState(0)
   const [sortKey, setSortKey] = useState('opportunity_score')
   const [sortDir, setSortDir] = useState(-1)
@@ -21,17 +49,28 @@ export default function App() {
   const [showSaved, setShowSaved] = useState(false)
   const [brief, setBrief] = useState(null)
   const [briefLoading, setBriefLoading] = useState(false)
+  // v4 state
+  const [selected, setSelected] = useState([])
+  const [serp, setSerp] = useState(null)
+  const [interest, setInterest] = useState(null)
+  const [interestLoading, setInterestLoading] = useState(false)
+  const [bulkText, setBulkText] = useState('')
+  const [bulkData, setBulkData] = useState(null)
+  const [bulkLoading, setBulkLoading] = useState(false)
+  const [bulkSortKey, setBulkSortKey] = useState('opportunity_score')
+  const [bulkSortDir, setBulkSortDir] = useState(-1)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
   useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
   useEffect(() => { localStorage.setItem('kw-saved', JSON.stringify(saved)) }, [saved])
+  useEffect(() => { try { localStorage.setItem('kw-country', country) } catch {} }, [country])
 
-  async function doResearch(s) {
-    setError(''); setBrief(null)
+  async function doResearch(s, ctry) {
+    setError(''); setBrief(null); setSerp(null); setInterest(null); setSelected([])
     if (s.length < 3) { setError('Seed keyword must be at least 3 characters.'); return }
     setLoading(true)
     try {
-      const r = await fetch(`${API}/research`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seed: s, deep }) })
+      const r = await fetch(`${API}/research`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ seed: s, deep, country: ctry || country }) })
       const d = await r.json()
       if (!r.ok) throw new Error(d.detail || 'Search failed')
       setData(d)
@@ -39,8 +78,8 @@ export default function App() {
     setLoading(false)
   }
 
-  function research(e) { e.preventDefault(); doResearch(seed.trim()) }
-  function trendClick(t) { setSeed(t.title); doResearch(t.title) }
+  function research(e) { e.preventDefault(); doResearch(seed.trim(), country) }
+  function trendClick(t) { setMode('research'); setSeed(t.title); doResearch(t.title, country) }
 
   const rows = useMemo(() => {
     if (!data) return []
@@ -48,6 +87,7 @@ export default function App() {
       (!showSaved || saved.includes(k.keyword)) &&
       (intent === 'All' || k.intent === intent) &&
       (type === 'All' || k.type === type) &&
+      (sourceFilter === 'All' || k.sources.includes(sourceFilter)) &&
       k.opportunity_score >= Number(minOpp) &&
       k.keyword.toLowerCase().includes(text.toLowerCase()))
     out = [...out].sort((a, b) => {
@@ -55,17 +95,34 @@ export default function App() {
       return (typeof av === 'string' ? av.localeCompare(bv) : av - bv) * sortDir
     })
     return out
-  }, [data, text, intent, type, minOpp, sortKey, sortDir, showSaved, saved])
+  }, [data, text, intent, type, sourceFilter, minOpp, sortKey, sortDir, showSaved, saved])
+
+  const topOpps = useMemo(() => {
+    if (!data) return []
+    return [...data.keywords].sort((a, b) => b.opportunity_score - a.opportunity_score).slice(0, 3)
+  }, [data])
 
   function toggleSort(k) { if (sortKey === k) setSortDir(d => -d); else { setSortKey(k); setSortDir(k === 'keyword' ? 1 : -1) } }
   function toggleSave(kw) { setSaved(s => s.includes(kw) ? s.filter(x => x !== kw) : [...s, kw]) }
+  function toggleSelect(kw) {
+    setSelected(s => {
+      if (s.includes(kw)) return s.filter(x => x !== kw)
+      if (s.length >= 5) { setError('Interest comparison is limited to 5 keywords — unselect one first.'); return s }
+      setError(''); return [...s, kw]
+    })
+  }
+
+  function downloadCsv(head, body, name) {
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([head + body], { type: 'text/csv' }))
+    a.download = name; a.click(); URL.revokeObjectURL(a.href)
+  }
+  const esc = v => `"${String(v).replaceAll('"', '""')}"`
 
   function exportCsv() {
     const head = 'keyword,sources,type,intent,word_count,difficulty,opportunity_score,relevance_score,cluster,covered_by_url\n'
-    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster, r.covered_by ? r.covered_by.url : ''].map(v => `"${String(v).replaceAll('"', '""')}"`).join(',')).join('\n')
-    const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([head + body], { type: 'text/csv' }))
-    a.download = 'keywords.csv'; a.click(); URL.revokeObjectURL(a.href)
+    const body = rows.map(r => [r.keyword, r.sources.join('|'), r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster, r.covered_by ? r.covered_by.url : ''].map(esc).join(',')).join('\n')
+    downloadCsv(head, body, 'keywords.csv')
   }
 
   async function makeBrief(kw) {
@@ -79,6 +136,55 @@ export default function App() {
     setBriefLoading(false)
   }
 
+  async function openSerp(kw) {
+    setSerp({ keyword: kw, loading: true })
+    try {
+      const r = await fetch(`${API}/serp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'SERP lookup failed')
+      setSerp({ keyword: kw, loading: false, data: d })
+    } catch (err) { setSerp({ keyword: kw, loading: false, data: { available: false, reason: 'Live search results could not be fetched right now — try again shortly.' } }) }
+  }
+
+  async function compareInterest() {
+    if (!selected.length) return
+    setInterestLoading(true); setInterest(null)
+    try {
+      const r = await fetch(`${API}/interest`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keywords: selected, country }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Interest lookup failed')
+      setInterest(d)
+    } catch (err) { setInterest({ available: false, results: {}, keywords: selected }) }
+    setInterestLoading(false)
+  }
+
+  async function doBulk() {
+    setError('')
+    const kws = bulkText.split('\n').map(s => s.trim()).filter(Boolean)
+    if (!kws.length) { setError('Paste at least one keyword (one per line).'); return }
+    setBulkLoading(true); setBulkData(null)
+    try {
+      const r = await fetch(`${API}/bulk`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keywords: kws, country }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Bulk analysis failed')
+      setBulkData(d)
+    } catch (err) { setError(err.message || 'Bulk analysis failed') }
+    setBulkLoading(false)
+  }
+
+  const bulkRows = useMemo(() => {
+    if (!bulkData) return []
+    return [...bulkData.keywords].sort((a, b) => {
+      const av = a[bulkSortKey], bv = b[bulkSortKey]
+      return (typeof av === 'string' ? av.localeCompare(bv) : av - bv) * bulkSortDir
+    })
+  }, [bulkData, bulkSortKey, bulkSortDir])
+
+  function toggleBulkSort(k) { if (bulkSortKey === k) setBulkSortDir(d => -d); else { setBulkSortKey(k); setBulkSortDir(k === 'keyword' ? 1 : -1) } }
+
+  function exportBulkCsv() {
+    const head = 'keyword,variant_count,question_count,type,intent,word_count,difficulty,opportunity_score,relevance_score,cluster,covered_by_url\n'
+    const body = bulkRows.map(r => [r.keyword, r.variant_count, r.question_count, r.type, r.intent, r.word_count, r.difficulty, r.opportunity_score, r.relevance_score, r.cluster, r.covered_by ? r.covered_by.url : ''].map(esc).join(',')).join('\n')
+    downloadCsv(head, body, 'bulk-keywords.csv')
+  }
+
   const grouped = useMemo(() => {
     const m = {}
     rows.forEach(r => { (m[r.cluster] = m[r.cluster] || []).push(r) })
@@ -88,6 +194,7 @@ export default function App() {
   const table = (list) => (
     <div className="tableWrap"><table>
       <thead><tr>
+        <th className="selCol" title="Select up to 5 keywords to compare Google Trends interest">✓</th>
         <th onClick={() => toggleSort('keyword')}>Keyword ↕</th><th>Source</th><th>Type</th><th>Intent</th>
         <th onClick={() => toggleSort('difficulty')}>Difficulty (est.) ↕</th>
         <th onClick={() => toggleSort('opportunity_score')}>Opportunity ↕</th>
@@ -95,35 +202,92 @@ export default function App() {
       </tr></thead>
       <tbody>{list.map(r => (
         <tr key={r.keyword}>
+          <td className="selCol"><input type="checkbox" checked={selected.includes(r.keyword)} onChange={() => toggleSelect(r.keyword)} aria-label={`Select ${r.keyword} for interest comparison`} /></td>
           <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
             {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
-          <td>{r.sources.join(', ')}</td><td>{r.type}</td><td>{r.intent}</td>
-          <td>{r.difficulty}</td><td><span className="badge">{r.opportunity_score}</span></td><td>{r.relevance_score}</td><td>{r.cluster}</td>
-          <td><button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button></td>
+          <td className="srcCell">{r.sources.join(', ')}</td>
+          <td><span className="pill pillType">{r.type}</span></td>
+          <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
+          <td><Bar value={r.difficulty} tone="barDiff" /></td>
+          <td><Bar value={r.opportunity_score} tone="barOpp" /></td>
+          <td>{r.relevance_score}</td><td>{r.cluster}</td>
+          <td className="actions">
+            <button className="miniBtn" onClick={() => openSerp(r.keyword)} title="Live top-10 SERP analysis">SERP</button>
+            <button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button>
+          </td>
         </tr>))}
       </tbody></table></div>
   )
 
+  const liveCount = sources.filter(s => s.live).length
+
   return (
     <div className="page">
-      <header><h1>Keyword Research Tool</h1><p>Free keyword ideas for blogging — built for SoloBiz AI Tools.</p>
-        <p className="note">No fake volume — scores are estimates from free signals.</p>
+      <header>
+        <div className="masthead">
+          <div>
+            <h1>Keyword Research Tool</h1>
+            <p>Free keyword ideas for blogging — built for SoloBiz AI Tools.</p>
+            <p className="note">No fake volume — scores are estimates from free signals.</p>
+          </div>
+          <div className="headStats">
+            <div><strong>{sources.length ? `${liveCount}/${sources.length}` : '…'}</strong><span>Sources live</span></div>
+            <div><strong>{data ? data.stats.total : '—'}</strong><span>Last run keywords</span></div>
+            <div><strong>{saved.length}</strong><span>Saved</span></div>
+          </div>
+        </div>
         {sources.length > 0 && <p className="sources">Sources: {sources.map(s => `${s.name}: ${s.live ? 'live ✓' : 'down ✗'}`).join(' · ')}</p>}
       </header>
-      <form onSubmit={research} className="searchBar">
-        <input value={seed} onChange={e => setSeed(e.target.value)} placeholder="Seed keyword, e.g. ai tools for freelancers" aria-label="Seed keyword" />
-        <label className="deepToggle"><input type="checkbox" checked={deep} onChange={e => setDeep(e.target.checked)} /> Deep expansion (A–Z, slower)</label>
-        <button type="submit" disabled={loading}>{loading ? 'Researching…' : 'Research'}</button>
-      </form>
-      {trends.length > 0 && <section className="trends">
+
+      <section className="controlsCard">
+        <div className="tabs" role="tablist">
+          <button type="button" role="tab" aria-selected={mode === 'research'} className={mode === 'research' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('research')}>Research</button>
+          <button type="button" role="tab" aria-selected={mode === 'bulk'} className={mode === 'bulk' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('bulk')}>Bulk analysis</button>
+        </div>
+        {mode === 'research' ? (
+          <form onSubmit={research} className="searchBar">
+            <input value={seed} onChange={e => setSeed(e.target.value)} placeholder="Seed keyword, e.g. ai tools for freelancers" aria-label="Seed keyword" />
+            <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
+              {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+            </select>
+            <label className="deepToggle"><input type="checkbox" checked={deep} onChange={e => setDeep(e.target.checked)} /> Deep expansion (A–Z, slower)</label>
+            <button type="submit" disabled={loading}>{loading ? 'Researching…' : 'Research'}</button>
+          </form>
+        ) : (
+          <div className="bulkBox">
+            <textarea value={bulkText} onChange={e => setBulkText(e.target.value)} rows={7}
+              placeholder={'One keyword per line (max 50), e.g.\nai tools for freelancers\nbest free crm software\nchatgpt vs claude'} aria-label="Bulk keywords" />
+            <div className="bulkControls">
+              <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
+                {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+              </select>
+              <span className="bulkHint">Light analysis: autocomplete variant counts + the usual estimate scores, per keyword.</span>
+              <button type="button" onClick={doBulk} disabled={bulkLoading}>{bulkLoading ? 'Analysing…' : 'Analyse keywords'}</button>
+            </div>
+          </div>
+        )}
+      </section>
+
+      {mode === 'research' && trends.length > 0 && <section className="trends">
         <h2>Trending in the US today</h2>
         <div className="trendList">{trends.map(t => (
           <button key={t.title} type="button" className="trend" onClick={() => trendClick(t)}>{t.title}{t.approx_traffic && <span> · {t.approx_traffic} searches</span>}</button>
         ))}</div>
       </section>}
+
       {error && <div className="error" role="alert">{error}</div>}
-      {loading && <p className="loading">Fetching suggestions from free sources…</p>}
-      {data && <>
+
+      {mode === 'research' && loading && <div className="skeleton" aria-live="polite">
+        <p className="loading">Fetching suggestions from free sources — this takes a few seconds…</p>
+        <div className="skelRow" /><div className="skelRow" /><div className="skelRow short" />
+      </div>}
+
+      {mode === 'research' && !loading && !data && <section className="emptyState">
+        <h2>Start with a seed keyword</h2>
+        <p>Type a topic like <em>ai tools for freelancers</em>, pick a country, and hit Research. You get hundreds of keyword ideas from six free autocomplete sources, with estimate scores, clusters, a live SERP check per keyword, and a blog brief for any row you click.</p>
+      </section>}
+
+      {mode === 'research' && data && <>
         <section className="stats">
           <div><strong>{data.stats.total}</strong><span>Total keywords</span></div>
           <div><strong>{data.stats.questions}</strong><span>Questions</span></div>
@@ -131,6 +295,22 @@ export default function App() {
           <div><strong>{data.stats.clusters}</strong><span>Clusters</span></div>
           <div><strong>{saved.length}</strong><span>Saved</span></div>
         </section>
+        {topOpps.length > 0 && <section className="topOpps">
+          <h2>Top opportunities</h2>
+          <div className="oppCards">{topOpps.map(r => (
+            <article key={r.keyword} className="oppCard">
+              <button className="kw oppKw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
+              {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+              <div className="oppMeta"><span className="badge">{r.opportunity_score}</span><span className="oppCluster">{r.cluster}</span></div>
+              <label className="barLabel">Difficulty (est.)</label><Bar value={r.difficulty} tone="barDiff" />
+              <label className="barLabel">Opportunity</label><Bar value={r.opportunity_score} tone="barOpp" />
+              <div className="oppActions">
+                <button className="miniBtn" onClick={() => openSerp(r.keyword)}>SERP</button>
+                <button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button>
+              </div>
+            </article>
+          ))}</div>
+        </section>}
         <section className="filters">
           <input value={text} onChange={e => setText(e.target.value)} placeholder="Filter keywords…" aria-label="Filter keywords" />
           <select value={intent} onChange={e => setIntent(e.target.value)} aria-label="Intent filter">
@@ -139,15 +319,99 @@ export default function App() {
           <select value={type} onChange={e => setType(e.target.value)} aria-label="Type filter">
             <option>All</option><option>seed</option><option>question</option><option>long-tail</option><option>commercial</option><option>comparison</option><option>core</option>
           </select>
+          <select value={sourceFilter} onChange={e => setSourceFilter(e.target.value)} aria-label="Source filter">
+            <option>All</option><option>google</option><option>youtube</option><option>bing</option><option>duckduckgo</option><option>amazon</option><option>wikipedia</option>
+          </select>
           <label>Min opportunity <input type="number" min="0" max="100" value={minOpp} onChange={e => setMinOpp(e.target.value)} /></label>
           <label><input type="checkbox" checked={groupByCluster} onChange={e => setGroupByCluster(e.target.checked)} /> Group by cluster</label>
           <label><input type="checkbox" checked={showSaved} onChange={e => setShowSaved(e.target.checked)} /> Saved only</label>
           <button onClick={exportCsv} type="button">Export CSV ({rows.length})</button>
+          <button onClick={compareInterest} type="button" disabled={!selected.length || interestLoading} title="Compare Google Trends relative interest for the ticked keywords (max 5)">
+            {interestLoading ? 'Loading interest…' : `Compare interest (${selected.length}/5)`}
+          </button>
         </section>
-        <p className="count">Showing {rows.length} of {data.stats.total} keywords. Click a keyword for a blog brief.</p>
+        <p className="count">Showing {rows.length} of {data.stats.total} keywords. Click a keyword for a blog brief · tick up to 5 to compare Trends interest · SERP = live top-10 check.</p>
         {groupByCluster ? grouped.map(([c, list]) => <div key={c}><h2 className="clusterTitle">{c} ({list.length})</h2>{table(list)}</div>) : table(rows)}
-        {rows.length === 0 && <p>No keywords match these filters.</p>}
+        {rows.length === 0 && <p className="emptyNote">No keywords match these filters — loosen the filters or lower the minimum opportunity.</p>}
       </>}
+
+      {serp && <section className="drawer" aria-live="polite">
+        <div className="drawerHead">
+          <h2>Live SERP: {serp.keyword}</h2>
+          <button className="miniBtn" onClick={() => setSerp(null)}>Close ✕</button>
+        </div>
+        {serp.loading && <p className="loading">Fetching the live top 10…</p>}
+        {!serp.loading && serp.data && !serp.data.available && <p className="quietNote">{serp.data.reason || 'Live search results are unavailable right now.'}</p>}
+        {!serp.loading && serp.data && serp.data.available && <>
+          <div className="serpStats">
+            <div><strong>{serp.data.serp_difficulty}</strong><span>SERP difficulty (live top-10)</span></div>
+            <div><strong>{serp.data.big_domain_count}/10</strong><span>Big-authority domains</span></div>
+            <div><strong>{serp.data.title_match_count}/10</strong><span>Titles matching keyword</span></div>
+            <div><strong>{serp.data.result_count ? serp.data.result_count.toLocaleString() : '—'}</strong><span>Results reported by {serp.data.engine}</span></div>
+          </div>
+          <p className="quietNote">Based on live top-10 results from {serp.data.engine} — not the estimate column in the table.</p>
+          <ol className="serpList">{serp.data.results.map(r => (
+            <li key={r.position}><span className="serpPos">{r.position}</span>
+              <span className="serpMain"><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a><span className="serpDomain">{r.domain}</span></span>
+            </li>))}
+          </ol>
+          <p className="quietNote">{serp.data.note}</p>
+        </>}
+      </section>}
+
+      {interest && <section className="drawer" aria-live="polite">
+        <div className="drawerHead">
+          <h2>Trends interest comparison</h2>
+          <button className="miniBtn" onClick={() => setInterest(null)}>Close ✕</button>
+        </div>
+        <p className="quietNote">Relative interest 0–100 — Google Trends (not search volume) · last 12 months · {interest.geo || country}</p>
+        {!interest.available && <p className="quietNote">Trends unavailable right now — Google Trends often rate-limits this server. Try again later; nothing else is affected.</p>}
+        {interest.available && <div className="interestGrid">{interest.keywords.map(kw => {
+          const s = interest.results[kw]
+          if (!s || !s.available) return <div key={kw} className="interestCard"><h3>{kw}</h3><p className="quietNote">Trends unavailable right now for this keyword.</p></div>
+          return <div key={kw} className="interestCard">
+            <h3>{kw}</h3>
+            <Sparkline values={s.series} />
+            <p className="interestNums">Latest <strong>{s.latest}</strong> · Average <strong>{s.average}</strong> · Trend <strong className={`dir-${s.direction}`}>{s.direction}</strong></p>
+          </div>
+        })}</div>}
+      </section>}
+
+      {mode === 'bulk' && bulkLoading && <div className="skeleton" aria-live="polite">
+        <p className="loading">Running light analysis — a few seconds for a full list…</p>
+        <div className="skelRow" /><div className="skelRow" /><div className="skelRow short" />
+      </div>}
+      {mode === 'bulk' && !bulkLoading && !bulkData && <section className="emptyState">
+        <h2>Analyse a list you already have</h2>
+        <p>Paste up to 50 keywords, one per line. Each gets autocomplete variant counts plus the same documented estimate scores as Research — handy for checking a list from a spreadsheet or a client brief.</p>
+      </section>}
+      {mode === 'bulk' && bulkData && <>
+        <p className="count">Analysed {bulkData.stats.total} keywords ({bulkData.country}). Scores are estimates computed against each keyword itself — no volume/CPC.</p>
+        <section className="filters"><button onClick={exportBulkCsv} type="button">Export bulk CSV ({bulkRows.length})</button></section>
+        <div className="tableWrap"><table>
+          <thead><tr>
+            <th onClick={() => toggleBulkSort('keyword')}>Keyword ↕</th>
+            <th onClick={() => toggleBulkSort('variant_count')}>Variants ↕</th>
+            <th onClick={() => toggleBulkSort('question_count')}>Questions ↕</th>
+            <th>Type</th><th>Intent</th>
+            <th onClick={() => toggleBulkSort('difficulty')}>Difficulty (est.) ↕</th>
+            <th onClick={() => toggleBulkSort('opportunity_score')}>Opportunity ↕</th>
+            <th onClick={() => toggleBulkSort('relevance_score')}>Relevance ↕</th><th>Cluster</th>
+          </tr></thead>
+          <tbody>{bulkRows.map(r => (
+            <tr key={r.keyword}>
+              <td><span className="kwText">{r.keyword}</span>
+                {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
+              <td>{r.variant_count}</td><td>{r.question_count}</td>
+              <td><span className="pill pillType">{r.type}</span></td>
+              <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
+              <td><Bar value={r.difficulty} tone="barDiff" /></td>
+              <td><Bar value={r.opportunity_score} tone="barOpp" /></td>
+              <td>{r.relevance_score}</td><td>{r.cluster}</td>
+            </tr>))}
+          </tbody></table></div>
+      </>}
+
       {briefLoading && <p className="loading">Building brief…</p>}
       {brief && <section className="brief">
         <h2>Blog Brief: {brief.keyword}</h2>
@@ -162,7 +426,10 @@ export default function App() {
         </>}
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
-      <footer><p>Data: Google / YouTube / Bing / DuckDuckGo autocomplete (free) · US daily trends via Google Trends RSS · coverage &amp; internal links from the SoloBiz RSS feed. Difficulty &amp; opportunity are heuristic estimates, not search volume.</p></footer>
+      <footer>
+        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · US daily trends via Google Trends RSS · live SERP checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the SoloBiz RSS feed.</p>
+        <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
+      </footer>
     </div>
   )
 }

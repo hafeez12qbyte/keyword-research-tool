@@ -11,17 +11,23 @@ Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing r
  Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), non-English language word -34 (v2.1, unless the seed names that language — the blog is English), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
  Opportunity 0-100: 0.5*(100-difficulty) + intent fit (Informational +10, Commercial +13, Transactional +3, Navigational -12) + (relevance-55)*0.6 + long-tail bonus (wc>=5: +4, wc>=7: +2) + comparison bonus +6; clamp 0-100.
  Clusters: FIXED taxonomy of 12 names only (see CLUSTER_TAXONOMY); every keyword gets exactly one. v2.1 widened the rule coverage (audiences/sectors, brands & platforms, list/directory phrasing, definitional phrases, plurals) after a real 'ai tools' export put 27% in 'Other' — same 12 names, 'Other' now ~2%.
+v4 additions (2026-12-06):
+ - Two new autocomplete sources on the same bounded expansion subset (first 8 queries): Amazon completion API (modern /api/2017/suggestions shape — verified live 200 from the build VM; per-country marketplace id) and Wikipedia opensearch (verified live 200). Research upstream budget: 79 calls max normal, 119 deep.
+ - Country selection on /api/research and /api/bulk: country in {US, GB, PK, IN, AE, CA, AU} (unknown -> US), mapped per source (Google/YouTube hl+gl, Bing mkt, DuckDuckGo kl, Amazon marketplace + locale; Wikipedia stays en).
+ - POST /api/serp: live SERP difficulty from the REAL top-10 results (Bing HTML first, DuckDuckGo HTML fallback; 8s timeout, 1MB cap, 15-min cache, 20/min rate limit). serp_difficulty 0-100 = clamp(25 + 5.5*big_domain_count + 3.0*title_match_count + 2.0*distinct_domains - 1.5*duplicate_domains, 5, 95) — big domains are a curated ~60-domain authority set shipped in code (BIG_AUTHORITY_DOMAINS). result_count is returned only when the engine page itself prints it, else null. Fetch failure -> 200 {"available": false} (fail soft).
+ - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft).
+ - POST /api/bulk: light analysis of up to 50 user-supplied keywords (6/min rate limit): variant/question counts from <=6 Google Suggest calls per keyword, heuristics computed against each keyword itself, covered_by from the SoloBiz index.
 """
-import asyncio, os, re, ssl, time
+import asyncio, base64, html as html_lib, json, os, re, ssl, time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Keyword Research API", version="3.0.0")
+app = FastAPI(title="Keyword Research API", version="4.0.0")
 # SECURITY: no CORS middleware at all. The frontend is same-origin in production
 # (Vercel serves the SPA and /api from one origin) and local dev goes through the
 # Vite proxy, so no cross-origin access is needed — browsers get no
@@ -31,7 +37,7 @@ app = FastAPI(title="Keyword Research API", version="3.0.0")
 # Serverless caveat: on Vercel each function instance keeps its own counters, so
 # this is best-effort throttling per instance, not a global quota (see README).
 RL_WINDOW=60.0
-RL_LIMITS={"/api/research":10,"/api/brief":20}  # requests per window per IP
+RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6}  # requests per window per IP
 MAX_BODY_BYTES=16384
 _rl_hits={}
 def _client_ip(request):
@@ -62,7 +68,27 @@ async def unhandled_error(request: Request, exc: Exception):
     # Generic message only — never leak exception text or tracebacks to clients.
     return JSONResponse(status_code=500, content={"detail":"Something went wrong. Please try again."})
 UA={"User-Agent":"Mozilla/5.0 (KeywordResearchTool/1.0)"}
+BROWSER_UA={"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36","Accept-Language":"en-US,en;q=0.9"}
 TIMEOUT=6.0
+
+# --- v4: country selection. One allowed set; per-source parameter mapping.
+# Google/YouTube suggest take hl+gl, Bing osjson takes mkt, DuckDuckGo ac takes
+# kl, Amazon takes a marketplace id (mid) + locale (lop). Wikipedia stays en.
+# PK has no Amazon marketplace of its own -> falls back to .com (US mid).
+COUNTRIES={
+    "US":{"hl":"en","gl":"us","bing_mkt":"en-US","ddg_kl":"us-en","amazon_mid":"ATVPDKIKX0DER","amazon_lop":"en_US","trends_geo":"US"},
+    "GB":{"hl":"en","gl":"uk","bing_mkt":"en-GB","ddg_kl":"uk-en","amazon_mid":"A1F83G8C2ARO7P","amazon_lop":"en_GB","trends_geo":"GB"},
+    "PK":{"hl":"en","gl":"pk","bing_mkt":"en-PK","ddg_kl":"pk-en","amazon_mid":"ATVPDKIKX0DER","amazon_lop":"en_US","trends_geo":"PK"},
+    "IN":{"hl":"en","gl":"in","bing_mkt":"en-IN","ddg_kl":"in-en","amazon_mid":"A21TJRUUN4KGV","amazon_lop":"en_IN","trends_geo":"IN"},
+    "AE":{"hl":"en","gl":"ae","bing_mkt":"en-AE","ddg_kl":"ae-en","amazon_mid":"A2VIGQ35RCS4UG","amazon_lop":"en_AE","trends_geo":"AE"},
+    "CA":{"hl":"en","gl":"ca","bing_mkt":"en-CA","ddg_kl":"ca-en","amazon_mid":"A2EUQ1WTGCTBG2","amazon_lop":"en_CA","trends_geo":"CA"},
+    "AU":{"hl":"en","gl":"au","bing_mkt":"en-AU","ddg_kl":"au-en","amazon_mid":"A39IBJ37TRP1C6","amazon_lop":"en_AU","trends_geo":"AU"},
+}
+def country_cfg(code):
+    return COUNTRIES.get(str(code or "US").upper(), COUNTRIES["US"])
+def country_code(code):
+    code=str(code or "US").upper()
+    return code if code in COUNTRIES else "US"
 QUESTION_PREFIXES=["how","what","why","when","which","best","can","is"]
 MODIFIERS=["best","free","top","tutorial","examples","checklist","guide","tips","vs","alternative","2026","for beginners"]
 LETTERS=["a","b","c","e","f","g","h","m","p","s","t","w"]
@@ -84,8 +110,9 @@ def build_queries(seed, deep=False):
         if q not in seen: seen.add(q); out.append(q)
     return out  # 33 queries normal, 73 deep
 
-async def fetch_google(client,q,ds=None):
-    params={"client":"firefox","q":q}
+async def fetch_google(client,q,ds=None,cfg=None):
+    cfg=cfg or country_cfg("US")
+    params={"client":"firefox","q":q,"hl":cfg["hl"],"gl":cfg["gl"]}
     if ds: params["ds"]=ds
     try:
         r=await client.get("https://suggestqueries.google.com/complete/search",params=params,headers=UA,timeout=TIMEOUT)
@@ -95,21 +122,58 @@ async def fetch_google(client,q,ds=None):
     except Exception:
         return []
 
-async def fetch_bing(client,q):
+async def fetch_bing(client,q,cfg=None):
+    cfg=cfg or country_cfg("US")
     try:
-        r=await client.get("https://api.bing.com/osjson.aspx",params={"query":q},headers=UA,timeout=TIMEOUT)
+        r=await client.get("https://api.bing.com/osjson.aspx",params={"query":q,"mkt":cfg["bing_mkt"]},headers=UA,timeout=TIMEOUT)
         if r.status_code!=200 or not r.content: return []
         data=r.json()
         return data[1] if len(data)>1 and isinstance(data[1],list) else []
     except Exception:
         return []
 
-async def fetch_ddg(client,q):
+async def fetch_ddg(client,q,cfg=None):
+    cfg=cfg or country_cfg("US")
     try:
-        r=await client.get("https://duckduckgo.com/ac/",params={"q":q,"type":"list"},headers=UA,timeout=TIMEOUT)
+        r=await client.get("https://duckduckgo.com/ac/",params={"q":q,"type":"list","kl":cfg["ddg_kl"]},headers=UA,timeout=TIMEOUT)
         if r.status_code!=200: return []
         data=r.json()
         return data[1] if len(data)>1 and isinstance(data[1],list) else []
+    except Exception:
+        return []
+
+def parse_amazon(data):
+    # Modern completion API shape: {"suggestions":[{"value": "...", "type": "KEYWORD"}, ...]}
+    if not isinstance(data,dict): return []
+    out=[]
+    for s in data.get("suggestions") or []:
+        if isinstance(s,dict) and isinstance(s.get("value"),str) and s["value"].strip():
+            out.append(s["value"])
+    return out
+
+async def fetch_amazon(client,q,cfg=None):
+    cfg=cfg or country_cfg("US")
+    params={"session-id":"000-0000000-0000000","customer-id":"","request-id":"KWRESEARCH1","page-type":"Gateway",
+            "lop":cfg["amazon_lop"],"site-variant":"desktop","client-info":"amazon-search-ui","mid":cfg["amazon_mid"],
+            "alias":"aps","b2b":"0","fresh":"0","prefix":q,"limit":"11","suggestion-type":"KEYWORD"}
+    try:
+        r=await client.get("https://completion.amazon.com/api/2017/suggestions",params=params,headers=BROWSER_UA,timeout=TIMEOUT)
+        if r.status_code!=200: return []
+        return parse_amazon(r.json())
+    except Exception:
+        return []
+
+def parse_wikipedia(data):
+    # Opensearch shape: [query, [titles...], [descriptions...], [urls...]]
+    if isinstance(data,list) and len(data)>1 and isinstance(data[1],list):
+        return [x for x in data[1] if isinstance(x,str) and x.strip()]
+    return []
+
+async def fetch_wikipedia(client,q):
+    try:
+        r=await client.get("https://en.wikipedia.org/w/api.php",params={"action":"opensearch","search":q,"limit":10,"namespace":0,"format":"json"},headers=UA,timeout=TIMEOUT)
+        if r.status_code!=200: return []
+        return parse_wikipedia(r.json())
     except Exception:
         return []
 
@@ -121,6 +185,10 @@ async def check_source(client,name):
             res=await fetch_ddg(client,"ai tools")
         elif name=="youtube":
             res=await fetch_google(client,"ai tools",ds="yt")
+        elif name=="amazon":
+            res=await fetch_amazon(client,"ai tools")
+        elif name=="wikipedia":
+            res=await fetch_wikipedia(client,"ai tools")
         else:
             res=await fetch_google(client,"ai tools")
         return bool(res)
@@ -386,6 +454,7 @@ def cluster_for(kw, seed):
 class ResearchIn(BaseModel):
     seed: str
     deep: bool = False
+    country: str = "US"
 class BriefIn(BaseModel):
     keyword: str
     related_questions: list[str] | None = None
@@ -399,12 +468,14 @@ def health(): return {"ok":True,"service":"keyword-research"}
 @app.get("/api/sources")
 async def sources():
     async with _new_client() as client:
-        g,y,b,d = await asyncio.gather(check_source(client,"google"), check_source(client,"youtube"), check_source(client,"bing"), check_source(client,"duckduckgo"))
+        g,y,b,d,am,w = await asyncio.gather(check_source(client,"google"), check_source(client,"youtube"), check_source(client,"bing"), check_source(client,"duckduckgo"), check_source(client,"amazon"), check_source(client,"wikipedia"))
     return {"sources":[
         {"name":"google","live":g,"note":"Google Suggest autocomplete"},
         {"name":"youtube","live":y,"note":"YouTube Suggest autocomplete"},
         {"name":"bing","live":b,"note":"Bing autocomplete (osjson)"},
         {"name":"duckduckgo","live":d,"note":"DuckDuckGo autocomplete"},
+        {"name":"amazon","live":am,"note":"Amazon completion suggestions"},
+        {"name":"wikipedia","live":w,"note":"Wikipedia opensearch titles"},
     ]}
 
 @app.get("/api/trends")
@@ -419,6 +490,7 @@ async def research(body: ResearchIn):
     if len(seed)<3: raise HTTPException(status_code=400, detail="Seed keyword must be at least 3 characters.")
     if len(seed)>100: raise HTTPException(status_code=400, detail="Seed keyword is too long (max 100 characters).")
     queries=build_queries(seed, deep=body.deep)
+    cfg=country_cfg(body.country)
     results={}  # normalized -> {keyword, sources set}
     def add(items, source):
         for rank, it in enumerate(items):
@@ -431,12 +503,15 @@ async def research(body: ResearchIn):
             if rank<results[key]["best_rank"]: results[key]["best_rank"]=rank
     async with _new_client() as client:
         tasks=[]
-        # Google: all queries; YouTube: first 14; Bing + DuckDuckGo: first 8 each (graceful).
-        # Normal (33 queries): 63 upstream max. Deep (73 queries): 103 upstream max.
-        for q in queries: tasks.append(("google", fetch_google(client,q)))
-        for q in queries[:14]: tasks.append(("youtube", fetch_google(client,q,ds="yt")))
-        for q in queries[:8]: tasks.append(("bing", fetch_bing(client,q)))
-        for q in queries[:8]: tasks.append(("duckduckgo", fetch_ddg(client,q)))
+        # Google: all queries; YouTube: first 14; Bing, DuckDuckGo, Amazon and
+        # Wikipedia: first 8 each (all graceful). Normal (33 queries): 79 upstream
+        # max. Deep (73 queries): 119 upstream max.
+        for q in queries: tasks.append(("google", fetch_google(client,q,cfg=cfg)))
+        for q in queries[:14]: tasks.append(("youtube", fetch_google(client,q,ds="yt",cfg=cfg)))
+        for q in queries[:8]: tasks.append(("bing", fetch_bing(client,q,cfg=cfg)))
+        for q in queries[:8]: tasks.append(("duckduckgo", fetch_ddg(client,q,cfg=cfg)))
+        for q in queries[:8]: tasks.append(("amazon", fetch_amazon(client,q,cfg=cfg)))
+        for q in queries[:8]: tasks.append(("wikipedia", fetch_wikipedia(client,q)))
         gathered=await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
         for (source,_), res in zip(tasks, gathered):
             if isinstance(res, list): add(res, source)
@@ -454,7 +529,7 @@ async def research(body: ResearchIn):
     rows.sort(key=lambda r:(-r["opportunity_score"], r["keyword"]))
     clusters=sorted(set(r["cluster"] for r in rows))
     stats={"total":len(rows),"questions":sum(1 for r in rows if r["type"]=="question"),"avg_opportunity":round(sum(r["opportunity_score"] for r in rows)/len(rows),1) if rows else 0,"clusters":len(clusters),"sources_used":sorted(set(s for r in rows for s in r["sources"])),"covered":sum(1 for r in rows if r["covered_by"])}
-    return {"seed":seed,"deep":body.deep,"keywords":rows,"stats":stats,"clusters":clusters,"note":"No fake volume — scores are estimates from free signals."}
+    return {"seed":seed,"deep":body.deep,"country":country_code(body.country),"keywords":rows,"stats":stats,"clusters":clusters,"note":"No fake volume — scores are estimates from free signals."}
 
 @app.post("/api/brief")
 async def brief(body: BriefIn):
@@ -484,3 +559,293 @@ async def brief(body: BriefIn):
       "faqs":faqs,"faq_questions":faqs,
       "internal_links":internal_links,
       "internal_link_note":"Link this post from/to related SoloBiz AI Tools posts on the same cluster (e.g. your AI tools roundups and how-to guides) using the keyword or a close variant as anchor text, and link out from this post to 2-3 existing SoloBiz posts so the cluster builds topical authority."}
+
+# ================= v4: live SERP difficulty + top-10 panel =================
+# Curated set of ~60 obvious big-authority domains. A top-10 full of these is
+# hard to outrank for a small blog; a top-10 of small/niche domains is not.
+# This is a transparent heuristic input to serp_difficulty, NOT an authority
+# measurement (no backlink data is fetched or implied).
+BIG_AUTHORITY_DOMAINS={
+    "wikipedia.org","youtube.com","amazon.com","amazon.co.uk","amazon.in","reddit.com","quora.com",
+    "facebook.com","instagram.com","linkedin.com","x.com","twitter.com","tiktok.com","pinterest.com",
+    "apple.com","google.com","microsoft.com","netflix.com","spotify.com","github.com","stackoverflow.com",
+    "nytimes.com","bbc.com","bbc.co.uk","cnn.com","theguardian.com","forbes.com","bloomberg.com",
+    "washingtonpost.com","wsj.com","reuters.com","wired.com","techcrunch.com","theverge.com",
+    "businessinsider.com","cnbc.com","medium.com","substack.com","hubspot.com","shopify.com",
+    "wordpress.com","wix.com","squarespace.com","canva.com","adobe.com","salesforce.com",
+    "investopedia.com","nerdwallet.com","healthline.com","webmd.com","mayoclinic.org","nih.gov",
+    "gov.uk","usa.gov","imdb.com","rottentomatoes.com","tripadvisor.com","yelp.com","ebay.com",
+    "etsy.com","walmart.com","target.com","bestbuy.com","indeed.com","glassdoor.com","coursera.org",
+    "udemy.com","khanacademy.org","britannica.com","wikihow.com","pcmag.com","cnet.com","tomsguide.com",
+}
+SERP_TIMEOUT=8.0
+SERP_MAX_BYTES=1_000_000
+SERP_CACHE_TTL=900.0
+_serp_cache={}
+
+def _strip_tags(s):
+    return " ".join(html_lib.unescape(re.sub(r"<[^>]+>"," ",s or "")).split())
+
+def _domain_of(url):
+    try: h=urlparse(url).hostname or ""
+    except Exception: return ""
+    h=h.lower()
+    return h[4:] if h.startswith("www.") else h
+
+def _bing_real_url(href):
+    # Bing result anchors are redirectors carrying the real URL base64-encoded
+    # in the "u=a1..." query parameter; decode it, else keep the href.
+    try:
+        for part in urlparse(href).query.split("&"):
+            if part.startswith("u=a1"):
+                b=part[4:]; b+="="*(-len(b)%4)
+                decoded=base64.urlsafe_b64decode(b).decode("utf-8","ignore")
+                if decoded.startswith("http"): return decoded
+    except Exception:
+        pass
+    return href
+
+def parse_bing_serp(html_text):
+    if not html_text or len(html_text)>SERP_MAX_BYTES: return [], None
+    results=[]
+    for block in re.findall(r'<li class="b_algo".*?</li>', html_text, re.S):
+        m=re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        if not m: continue
+        url=_bing_real_url(html_lib.unescape(m.group(1)))
+        domain=_domain_of(url)
+        if not domain or domain=="bing.com" or domain.endswith(".bing.com"): continue
+        title=_strip_tags(m.group(2))
+        if not title: continue
+        results.append({"position":len(results)+1,"title":title,"url":url,"domain":domain})
+        if len(results)>=10: break
+    count=None
+    cm=re.search(r'class="sb_count"[^>]*>\s*([\d,]+)\s+results?', html_text)
+    if cm:
+        try: count=int(cm.group(1).replace(",",""))
+        except Exception: count=None
+    return results, count
+
+def parse_ddg_serp(html_text):
+    if not html_text or len(html_text)>SERP_MAX_BYTES: return [], None
+    results=[]
+    for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html_text, re.S):
+        href=html_lib.unescape(m.group(1)); url=href
+        try:
+            for part in urlparse(href).query.split("&"):
+                if part.startswith("uddg="): url=unquote(part[5:]); break
+        except Exception:
+            pass
+        domain=_domain_of(url)
+        if not domain or "duckduckgo.com" in domain: continue
+        title=_strip_tags(m.group(2))
+        if not title: continue
+        results.append({"position":len(results)+1,"title":title,"url":url,"domain":domain})
+        if len(results)>=10: break
+    return results, None
+
+def serp_signals(results, keyword):
+    kw_tokens=[w for w in _tokens(keyword) if len(w)>=2]
+    def _is_big(d):
+        return any(d==b or d.endswith("."+b) for b in BIG_AUTHORITY_DOMAINS)
+    big=sum(1 for r in results if _is_big(r["domain"]))
+    title_matches=0
+    for r in results:
+        title_tokens=set(_tokens(r["title"]))
+        if kw_tokens and all(w in title_tokens for w in kw_tokens): title_matches+=1
+    distinct=len({r["domain"] for r in results})
+    return big, title_matches, distinct
+
+def serp_difficulty(results, keyword):
+    # Documented formula (see README): base 25; +5.5 per big-authority domain in
+    # the top 10; +3.0 per result whose title contains every keyword token;
+    # +2.0 per distinct domain; -1.5 per repeated (duplicate) domain; clamp 5-95.
+    if not results: return None
+    big, title_matches, distinct=serp_signals(results, keyword)
+    score=25 + 5.5*big + 3.0*title_matches + 2.0*distinct - 1.5*(len(results)-distinct)
+    return max(5, min(95, round(score)))
+
+async def fetch_serp(client, kw):
+    results=[]; count=None; engine=None
+    try:
+        r=await client.get("https://www.bing.com/search", params={"q":kw,"count":"10"}, headers=BROWSER_UA, timeout=SERP_TIMEOUT)
+        if r.status_code==200 and len(r.content)<=SERP_MAX_BYTES:
+            results,count=parse_bing_serp(r.text)
+            if results: engine="bing"
+    except Exception:
+        results=[]
+    if not results:
+        try:
+            r=await client.get("https://html.duckduckgo.com/html/", params={"q":kw}, headers=BROWSER_UA, timeout=SERP_TIMEOUT)
+            if r.status_code==200 and len(r.content)<=SERP_MAX_BYTES:
+                results,count=parse_ddg_serp(r.text)
+                if results: engine="duckduckgo"
+        except Exception:
+            results=[]
+    if not results:
+        return {"keyword":kw,"available":False,"reason":"Live search results could not be fetched right now — try again shortly."}
+    big,title_matches,_distinct=serp_signals(results,kw)
+    return {"keyword":kw,"available":True,"engine":engine,"results":results,"result_count":count,
+            "big_domain_count":big,"title_match_count":title_matches,
+            "serp_difficulty":serp_difficulty(results,kw),
+            "note":"SERP difficulty is computed from the live top-10 results above (big-authority domains, exact title matches, domain diversity) — it is not a measured ranking score and there is no volume data behind it."}
+
+class SerpIn(BaseModel):
+    keyword: str
+
+@app.post("/api/serp")
+async def serp(body: SerpIn):
+    kw=" ".join(body.keyword.strip().split())
+    if len(kw)<3: raise HTTPException(status_code=400, detail="Keyword must be at least 3 characters.")
+    if len(kw)>100: raise HTTPException(status_code=400, detail="Keyword is too long (max 100 characters).")
+    key=kw.lower(); now=time.time()
+    cached=_serp_cache.get(key)
+    if cached and now-cached["at"]<SERP_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        data=await fetch_serp(client, kw)
+    if data.get("available"): _serp_cache[key]={"at":now,"data":data}
+    return data
+
+# ================= v4: Google Trends relative interest =================
+# RELATIVE interest 0-100 exactly as Google Trends publishes it — NOT search
+# volume. Uses the public explore -> widgetdata/multiline flow with the same
+# client. Google rate-limits (429) datacenter IPs frequently: every failure
+# path returns per-keyword {"available": false} with HTTP 200 (fail soft).
+INTEREST_CACHE_TTL=1800.0
+_interest_cache={}
+
+def parse_trends_series(text):
+    if not text: return None
+    start=text.find("{")
+    if start<0: return None
+    try: data=json.loads(text[start:])
+    except Exception: return None
+    timeline=(data.get("default") or {}).get("timelineData") or []
+    series=[]
+    for point in timeline:
+        vals=point.get("value") or []
+        series.append([int(v) if isinstance(v,(int,float)) else 0 for v in vals])
+    return series or None
+
+def _interest_stats(values):
+    if not values: return None
+    n=len(values); third=max(1,n//3)
+    first=sum(values[:third])/third; last=sum(values[-third:])/third
+    direction="rising" if last-first>=5 else "falling" if first-last>=5 else "flat"
+    return {"latest":values[-1],"average":round(sum(values)/n,1),"direction":direction,"series":values}
+
+async def fetch_interest(client, keywords, geo):
+    req={"comparisonItem":[{"keyword":k,"geo":geo,"time":"today 12-m"} for k in keywords],"category":0,"property":""}
+    try:
+        r=await client.get("https://trends.google.com/trends/api/explore", params={"hl":"en-US","tz":"0","req":json.dumps(req)}, headers=BROWSER_UA, timeout=12.0)
+        if r.status_code!=200: return None
+        start=r.text.find("{")
+        if start<0: return None
+        data=json.loads(r.text[start:])
+    except Exception:
+        return None
+    widget=None
+    for w in data.get("widgets") or []:
+        if w.get("id")=="TIMESERIES": widget=w; break
+    if not widget: return None
+    try:
+        r=await client.get("https://trends.google.com/trends/api/widgetdata/multiline", params={"hl":"en-US","tz":"0","req":json.dumps(widget.get("request") or {}),"token":widget.get("token","")}, headers=BROWSER_UA, timeout=12.0)
+        if r.status_code!=200: return None
+        matrix=parse_trends_series(r.text)
+    except Exception:
+        return None
+    if not matrix: return None
+    out={}
+    for i,kw in enumerate(keywords):
+        stats=_interest_stats([row[i] if i<len(row) else 0 for row in matrix][-53:])
+        if stats: out[kw]=stats
+    return out or None
+
+class InterestIn(BaseModel):
+    keywords: list[str]
+    country: str = "US"
+
+@app.post("/api/interest")
+async def interest(body: InterestIn):
+    kws=[]; seen=set()
+    for k in body.keywords or []:
+        kk=" ".join(str(k).strip().split())
+        if len(kk)>100: raise HTTPException(status_code=400, detail="Each keyword must be at most 100 characters.")
+        if len(kk)>=3 and kk.lower() not in seen:
+            seen.add(kk.lower()); kws.append(kk)
+    if not kws: raise HTTPException(status_code=400, detail="Give at least one keyword (3-100 characters).")
+    if len(kws)>5: raise HTTPException(status_code=400, detail="Compare at most 5 keywords at a time.")
+    cfg=country_cfg(body.country); geo=cfg["trends_geo"]
+    key=(geo, tuple(k.lower() for k in kws)); now=time.time()
+    cached=_interest_cache.get(key)
+    if cached and now-cached["at"]<INTEREST_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        stats=await fetch_interest(client, kws, geo)
+    results={}
+    for kw in kws:
+        s=(stats or {}).get(kw)
+        results[kw]=dict({"available":True}, **s) if s else {"available":False}
+    data={"keywords":kws,"geo":geo,"results":results,"available":bool(stats),
+          "note":"Relative interest 0-100 from Google Trends (last 12 months) — NOT search volume."}
+    if stats: _interest_cache[key]={"at":now,"data":data}
+    return data
+
+# ================= v4: bulk keyword analysis =================
+# Light analysis only: per keyword, <=6 Google Suggest calls (seed + how/best/
+# what prefixes + free/vs suffixes) count distinct variants and question
+# variants; type/intent/difficulty/relevance/opportunity reuse the research
+# heuristics computed against the keyword itself; covered_by reuses the blog
+# index. Concurrency is capped and each keyword has a soft timeout — a slow
+# keyword degrades to a zero-variant row instead of failing the batch.
+class BulkIn(BaseModel):
+    keywords: list[str]
+    country: str = "US"
+
+def _bulk_row(kw, variant_count, question_count, posts):
+    typ,intent=classify(kw,kw)
+    diff=difficulty(kw,typ,intent,1,kw,None)
+    rel=relevance(kw,kw,typ,intent,1,None)
+    opp=opportunity(diff,typ,intent,len(kw.split()),rel)
+    return {"keyword":kw,"variant_count":variant_count,"question_count":question_count,"type":typ,"intent":intent,
+            "word_count":len(kw.split()),"difficulty":diff,"opportunity_score":opp,"relevance_score":rel,
+            "cluster":cluster_for(kw,kw),"covered_by":covered_for(kw,posts)}
+
+async def _bulk_one(client, kw, cfg, posts):
+    queries=[kw, f"how {kw}", f"best {kw}", f"what {kw}", f"{kw} free", f"{kw} vs"]
+    gathered=await asyncio.gather(*[fetch_google(client,q,cfg=cfg) for q in queries], return_exceptions=True)
+    variants=set(); questions=0
+    for res in gathered:
+        if not isinstance(res,list): continue
+        for it in res:
+            if not isinstance(it,str): continue
+            v=" ".join(it.strip().split())
+            if len(v)<3 or len(v)>120: continue
+            low=v.lower()
+            if low in variants: continue
+            variants.add(low)
+            parts=low.split()
+            if parts and parts[0] in QUESTION_WORDS: questions+=1
+    return _bulk_row(kw, len(variants), questions, posts)
+
+@app.post("/api/bulk")
+async def bulk(body: BulkIn):
+    kws=[]; seen=set()
+    for k in body.keywords or []:
+        kk=" ".join(str(k).strip().split())
+        if not kk: continue
+        if len(kk)>100: raise HTTPException(status_code=400, detail="Each keyword must be at most 100 characters.")
+        if kk.lower() in seen: continue
+        seen.add(kk.lower()); kws.append(kk)
+    if not kws: raise HTTPException(status_code=400, detail="Give at least one keyword.")
+    if len(kws)>50: raise HTTPException(status_code=400, detail="Bulk analysis is capped at 50 keywords per run.")
+    cfg=country_cfg(body.country)
+    async with _new_client() as client:
+        posts=await get_posts(client)
+        sem=asyncio.Semaphore(5)
+        async def run_one(kw):
+            async with sem:
+                try: return await asyncio.wait_for(_bulk_one(client,kw,cfg,posts), timeout=20.0)
+                except Exception: return _bulk_row(kw,0,0,posts)
+        rows=await asyncio.gather(*[run_one(k) for k in kws])
+    rows=sorted(rows, key=lambda r:(-r["opportunity_score"], r["keyword"]))
+    return {"country":country_code(body.country),"keywords":rows,"stats":{"total":len(rows)},
+            "note":"Light analysis: variant counts come from Google autocomplete only; scores are the same documented estimates as research, computed against each keyword itself. No volume/CPC."}
