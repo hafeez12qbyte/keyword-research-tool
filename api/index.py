@@ -15,7 +15,7 @@ v4 additions (2026-12-06):
  - Two new autocomplete sources on the same bounded expansion subset (first 8 queries): Amazon completion API (modern /api/2017/suggestions shape — verified live 200 from the build VM; per-country marketplace id) and Wikipedia opensearch (verified live 200). Research upstream budget: 79 calls max normal, 119 deep.
  - Country selection on /api/research and /api/bulk: country in {US, GB, PK, IN, AE, CA, AU} (unknown -> US), mapped per source (Google/YouTube hl+gl, Bing mkt, DuckDuckGo kl, Amazon marketplace + locale; Wikipedia stays en).
  - POST /api/serp: live SERP difficulty from the REAL top-10 results (Bing HTML first, DuckDuckGo HTML fallback; 8s timeout, 1MB cap, 15-min cache, 20/min rate limit). serp_difficulty 0-100 = clamp(25 + 5.5*big_domain_count + 3.0*title_match_count + 2.0*distinct_domains - 1.5*duplicate_domains, 5, 95) — big domains are a curated ~60-domain authority set shipped in code (BIG_AUTHORITY_DOMAINS). result_count is returned only when the engine page itself prints it, else null. Fetch failure -> 200 {"available": false} (fail soft).
- - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). Hotfix: the whole flow has a hard 12s total budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s, no retries) — from some IPs (Vercel's included) Trends stalls instead of failing, so if explore has not returned within the budget the widgetdata call is never started; unavailable results are cached 5 min so repeat clicks don't each burn the full budget.
+ - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). HARD DEADLINE, THREAD-ISOLATED: the whole sync flow runs in a worker thread (asyncio.to_thread) under a 12s budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s inside the thread, no retries). From some IPs (Vercel's included) Trends stalls inside the transport instead of failing, and an in-loop asyncio.wait_for around the async client did NOT return there — the deadline was only ever a cooperative request to the same event loop/transport that was stuck. The endpoint now awaits the thread with wait_for: at the deadline it returns {"available": false} whether or not the thread ever finishes (a stuck thread is abandoned, its result discarded); unavailable results are cached 5 min so repeat clicks don't each burn the full budget.
  - POST /api/bulk: light analysis of up to 50 user-supplied keywords (6/min rate limit): variant/question counts from <=6 Google Suggest calls per keyword, heuristics computed against each keyword itself, covered_by from the SoloBiz index.
 """
 import asyncio, base64, html as html_lib, json, os, re, ssl, time
@@ -710,16 +710,28 @@ async def serp(body: SerpIn):
 # volume. Uses the public explore -> widgetdata/multiline flow with the same
 # client. Google rate-limits (429) datacenter IPs frequently: every failure
 # path returns per-keyword {"available": false} with HTTP 200 (fail soft).
-# HARD TIME BUDGET: from some IPs the Trends endpoints stall instead of
-# failing, so the whole explore -> widgetdata flow must finish within
-# INTEREST_DEADLINE seconds or it is abandoned (available: false). Each call
-# also gets a tight httpx timeout (connect 3s / read 5s), there are no
-# retries, and asyncio.wait_for enforces the remaining budget even if the
-# transport ignores its timeout. Failures are cached briefly
-# (INTEREST_FAIL_CACHE_TTL) so repeat clicks don't each burn a full budget.
+# HARD TIME BUDGET, ENFORCED FROM OUTSIDE THE TRANSPORT: from some IPs the
+# Trends endpoints stall inside the transport instead of failing. The first
+# version of this flow awaited an httpx.AsyncClient in the event loop under
+# asyncio.wait_for — on Vercel that deadline never bit (two live curls hung
+# 30s/45s with the 12s budget in place): wait_for and the httpx timeouts are
+# cooperative requests to the same loop/transport state machine that is
+# stuck, so nothing guarantees their delivery. The flow therefore runs as a
+# SYNCHRONOUS httpx client inside a worker thread (asyncio.to_thread) and
+# the endpoint awaits that thread with wait_for(INTEREST_DEADLINE): the
+# coroutine returns available:false at the deadline even if the thread is
+# still parked in a stalled connect/TLS/read — the thread is abandoned, not
+# joined, and its late result is discarded. Inside the thread the flow keeps
+# its own monotonic budget plus per-call httpx timeouts (connect 3s /
+# read 5s, no retries) as a second layer, so a merely-slow upstream still
+# fails fast and the widgetdata call is never started on an empty budget.
+# Failures are cached briefly (INTEREST_FAIL_CACHE_TTL) so repeat clicks
+# don't each burn a full budget.
 INTEREST_CACHE_TTL=1800.0
 INTEREST_FAIL_CACHE_TTL=300.0
 INTEREST_DEADLINE=12.0  # total seconds for explore + widgetdata; tests monkeypatch this small
+TRENDS_EXPLORE_URL="https://trends.google.com/trends/api/explore"
+TRENDS_WIDGETDATA_URL="https://trends.google.com/trends/api/widgetdata/multiline"
 _interest_cache={}
 
 def _interest_call_timeout(remaining):
@@ -746,29 +758,39 @@ def _interest_stats(values):
     direction="rising" if last-first>=5 else "falling" if first-last>=5 else "flat"
     return {"latest":values[-1],"average":round(sum(values)/n,1),"direction":direction,"series":values}
 
-async def fetch_interest(client, keywords, geo):
+def _new_sync_client():
+    # Synchronous client for the interest flow ONLY — it is created and used
+    # entirely inside a worker thread (see fetch_interest), never on the
+    # event loop.
+    return httpx.Client(trust_env=False, proxy=PROXY, verify=ssl.create_default_context(),
+                        timeout=httpx.Timeout(connect=3.0, read=5.0, write=3.0, pool=3.0))
+
+def _fetch_interest_sync(keywords, geo):
+    # The whole explore -> widgetdata flow, synchronously, in a worker
+    # thread. Keeps its own monotonic budget + per-call timeouts as a second
+    # layer (a merely-slow upstream fails fast; widgetdata is never started
+    # on an empty budget) — but the endpoint does NOT rely on any of this to
+    # return on time; see fetch_interest.
     deadline=time.monotonic()+INTEREST_DEADLINE
     req={"comparisonItem":[{"keyword":k,"geo":geo,"time":"today 12-m"} for k in keywords],"category":0,"property":""}
     try:
-        remaining=deadline-time.monotonic()
-        if remaining<=0.05: return None
-        r=await asyncio.wait_for(client.get("https://trends.google.com/trends/api/explore", params={"hl":"en-US","tz":"0","req":json.dumps(req)}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining)), timeout=remaining)
-        if r.status_code!=200: return None
-        start=r.text.find("{")
-        if start<0: return None
-        data=json.loads(r.text[start:])
-    except Exception:
-        return None
-    widget=None
-    for w in data.get("widgets") or []:
-        if w.get("id")=="TIMESERIES": widget=w; break
-    if not widget: return None
-    try:
-        remaining=deadline-time.monotonic()
-        if remaining<=0.05: return None  # explore ate the budget — never start widgetdata
-        r=await asyncio.wait_for(client.get("https://trends.google.com/trends/api/widgetdata/multiline", params={"hl":"en-US","tz":"0","req":json.dumps(widget.get("request") or {}),"token":widget.get("token","")}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining)), timeout=remaining)
-        if r.status_code!=200: return None
-        matrix=parse_trends_series(r.text)
+        with _new_sync_client() as client:
+            remaining=deadline-time.monotonic()
+            if remaining<=0.05: return None
+            r=client.get(TRENDS_EXPLORE_URL, params={"hl":"en-US","tz":"0","req":json.dumps(req)}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining))
+            if r.status_code!=200: return None
+            start=r.text.find("{")
+            if start<0: return None
+            data=json.loads(r.text[start:])
+            widget=None
+            for w in data.get("widgets") or []:
+                if w.get("id")=="TIMESERIES": widget=w; break
+            if not widget: return None
+            remaining=deadline-time.monotonic()
+            if remaining<=0.05: return None  # explore ate the budget — never start widgetdata
+            r=client.get(TRENDS_WIDGETDATA_URL, params={"hl":"en-US","tz":"0","req":json.dumps(widget.get("request") or {}),"token":widget.get("token","")}, headers=BROWSER_UA, timeout=_interest_call_timeout(remaining))
+            if r.status_code!=200: return None
+            matrix=parse_trends_series(r.text)
     except Exception:
         return None
     if not matrix: return None
@@ -777,6 +799,18 @@ async def fetch_interest(client, keywords, geo):
         stats=_interest_stats([row[i] if i<len(row) else 0 for row in matrix][-53:])
         if stats: out[kw]=stats
     return out or None
+
+async def fetch_interest(keywords, geo):
+    # Thread isolation is the actual deadline enforcement: wait_for awaits a
+    # future backed by a worker thread, and on timeout it returns WITHOUT
+    # waiting for that thread — unlike the previous in-loop structure, its
+    # delivery does not depend on the stuck transport cooperating. A stuck
+    # thread is abandoned (it ends on its own per-call timeouts, or when the
+    # serverless instance is recycled) and its result is discarded.
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(_fetch_interest_sync, keywords, geo), timeout=INTEREST_DEADLINE)
+    except Exception:
+        return None
 
 class InterestIn(BaseModel):
     keywords: list[str]
@@ -796,8 +830,7 @@ async def interest(body: InterestIn):
     key=(geo, tuple(k.lower() for k in kws)); now=time.time()
     cached=_interest_cache.get(key)
     if cached and now-cached["at"]<cached.get("ttl", INTEREST_CACHE_TTL): return cached["data"]
-    async with _new_client() as client:
-        stats=await fetch_interest(client, kws, geo)
+    stats=await fetch_interest(kws, geo)
     results={}
     for kw in kws:
         s=(stats or {}).get(kw)

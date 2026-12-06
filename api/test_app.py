@@ -433,9 +433,14 @@ def test_v4_interest_fail_soft_429(monkeypatch):
     class _R429:
         status_code=429; text="Too Many Requests"; content=b"x"
     class _C429:
-        async def get(self, url, **kw): return _R429()
-    assert asyncio.run(_m.fetch_interest(_C429(), ["ai tools"], "US")) is None
-    async def no_interest(client, kws, geo): return None
+        def get(self, url, **kw): return _R429()
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+    monkeypatch.setattr(_m, "_new_sync_client", lambda: _C429())
+    assert _m._fetch_interest_sync(["ai tools"], "US") is None
+    # the async thread-isolated wrapper surfaces the same failure as None
+    assert asyncio.run(_m.fetch_interest(["ai tools"], "US")) is None
+    async def no_interest(kws, geo): return None
     monkeypatch.setattr(_m, "fetch_interest", no_interest)
     _m._interest_cache.clear()
     r=client.post("/api/interest", json={"keywords":["ai tools","chatgpt"]})
@@ -446,36 +451,96 @@ def test_v4_interest_fail_soft_429(monkeypatch):
     assert client.post("/api/interest", json={"keywords":[]}).status_code in (400,422)
 
 def test_v4_interest_hanging_transport_fails_fast(monkeypatch):
-    # Simulates the live Vercel hang: the Trends transport stalls instead of
-    # answering. With a small monkeypatched deadline the flow must abandon the
-    # explore call, never start widgetdata, and still return available:false
-    # fast; the failure is then cached briefly so a repeat click burns no
-    # second upstream call.
-    import time as _time
-    calls=[]
+    # Simulates the live Vercel hang: the Trends transport stalls inside the
+    # (sync, in-thread) explore call instead of answering. The endpoint's
+    # deadline is enforced from the event loop against the worker thread, so
+    # it must still return available:false fast and never start widgetdata;
+    # the failure is then cached briefly so a repeat click burns no second
+    # upstream call. The hanging get blocks on an Event (not a 30s sleep) so
+    # the test can release the abandoned thread instead of stalling exit.
+    import threading as _threading, time as _time
+    calls=[]; release=_threading.Event()
     class _Hang:
-        async def get(self, url, **kw):
+        def get(self, url, **kw):
             calls.append(url)
-            await asyncio.sleep(30)
+            release.wait(30)
+            raise RuntimeError("released")
     class _HangClient:
-        async def __aenter__(self): return _Hang()
-        async def __aexit__(self, *a): return False
+        def __enter__(self): return _Hang()
+        def __exit__(self, *a): return False
     monkeypatch.setattr(_m, "INTEREST_DEADLINE", 0.3)
-    monkeypatch.setattr(_m, "_new_client", lambda: _HangClient())
+    monkeypatch.setattr(_m, "_new_sync_client", lambda: _HangClient())
     _m._interest_cache.clear(); _m._rl_hits.clear()
-    t0=_time.monotonic()
-    r=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
-    elapsed=_time.monotonic()-t0
-    assert r.status_code==200 and r.json()["available"] is False
-    assert r.json()["results"]["hanging kw one"]=={"available":False}
-    assert elapsed<5, elapsed
-    assert len(calls)==1, calls  # explore only — widgetdata never started
-    t0=_time.monotonic()
-    r2=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
-    assert r2.status_code==200 and r2.json()["available"] is False
-    assert _time.monotonic()-t0<2  # served from the brief failure cache
-    assert len(calls)==1, calls  # no second upstream burn
-    _m._rl_hits.clear()
+    # The endpoint answers at the 0.3s deadline, but TestClient's per-request
+    # portal shuts its loop down with shutdown_default_executor, which joins
+    # the abandoned worker thread — so release that thread via a timer, or
+    # the harness (not the app) would hold the response until it wakes. The
+    # sharp end-to-end timing proof lives in the blackhole test below, which
+    # bypasses the portal entirely.
+    _threading.Timer(2.0, release.set).start()
+    try:
+        t0=_time.monotonic()
+        r=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
+        elapsed=_time.monotonic()-t0
+        assert r.status_code==200 and r.json()["available"] is False
+        assert r.json()["results"]["hanging kw one"]=={"available":False}
+        assert elapsed<5, elapsed
+        assert len(calls)==1, calls  # explore only — widgetdata never started
+        t0=_time.monotonic()
+        r2=client.post("/api/interest", json={"keywords":["hanging kw one","hanging kw two"]})
+        assert r2.status_code==200 and r2.json()["available"] is False
+        assert _time.monotonic()-t0<2  # served from the brief failure cache
+        assert len(calls)==1, calls  # no second upstream burn
+    finally:
+        release.set(); _m._rl_hits.clear()
+
+def test_v4_interest_blackhole_real_transport(monkeypatch):
+    # REAL transport against a REAL blackhole — no fake client at all. A
+    # local TCP server accepts the connection and never sends a single byte,
+    # so the sync flow's TLS handshake stalls mid-flight (the peer never
+    # answers the ClientHello). The transport's own timeouts are additionally
+    # neutralised (60s), so the ONLY thing that can return the endpoint at
+    # the monkeypatched 1s deadline is the thread isolation: the event loop
+    # abandons the parked worker thread and answers available:false itself.
+    # The request is driven through httpx.ASGITransport on a hand-managed
+    # loop, NOT TestClient: TestClient's per-request portal exits via
+    # asyncio.run, whose shutdown_default_executor joins the abandoned
+    # worker thread and would mask the app's true response time (verified
+    # during development: the ASGI app sent the full response at ~1.0s
+    # while TestClient delivered it only when the blackhole let go).
+    import asyncio as _asyncio, socket as _socket, threading as _threading, time as _time
+    srv=_socket.socket(); srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0)); srv.listen(4); port=srv.getsockname()[1]
+    stop=_threading.Event(); accepted=[]
+    def serve():
+        srv.settimeout(0.25)
+        while not stop.is_set():
+            try:
+                conn, _addr=srv.accept(); accepted.append(conn)
+                stop.wait(30); conn.close()  # hold open, send nothing, until test ends
+            except Exception:
+                pass
+    _threading.Thread(target=serve, daemon=True).start()
+    monkeypatch.setattr(_m, "TRENDS_EXPLORE_URL", f"https://127.0.0.1:{port}/trends/api/explore")
+    monkeypatch.setattr(_m, "PROXY", None)  # never route the blackhole via an env proxy
+    monkeypatch.setattr(_m, "_interest_call_timeout", lambda remaining: _m.httpx.Timeout(60.0))
+    monkeypatch.setattr(_m, "INTEREST_DEADLINE", 1.0)
+    _m._interest_cache.clear(); _m._rl_hits.clear()
+    async def do_post():
+        transport=_m.httpx.ASGITransport(app=_m.app)
+        async with _m.httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+            return await c.post("/api/interest", json={"keywords":["blackhole kw"]})
+    loop=_asyncio.new_event_loop()  # deliberately never closed: closing joins the executor
+    try:
+        t0=_time.monotonic()
+        r=loop.run_until_complete(do_post())
+        elapsed=_time.monotonic()-t0
+        assert r.status_code==200 and r.json()["available"] is False
+        assert r.json()["results"]["blackhole kw"]=={"available":False}
+        assert accepted, "request never reached the blackhole server"
+        assert elapsed<2.5, elapsed  # ~2x the 1s deadline — not the transport's 60s
+    finally:
+        stop.set(); srv.close(); _m._rl_hits.clear()
 
 def test_v4_country_mapping():
     assert _m.country_code("XX")=="US"
