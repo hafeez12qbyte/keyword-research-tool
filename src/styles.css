@@ -1,7 +1,13 @@
 :root{color-scheme:dark;--indigo:#1e1b4b;--amber:#fbbf24;--violet:#8b5cf6;--electric:#6366f1;--bg:#0b0926;--card:#161233;--card2:#1a1542;--field:#12102f;--text:#eceaff;--muted:#a5a3c7;--border:rgba(255,255,255,.08);--line:rgba(255,255,255,.10);--shadow:0 2px 12px rgba(2,0,16,.45);--font-sans:'Manrope Variable',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--font-display:'Space Grotesk Variable','Manrope Variable',system-ui,sans-serif}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent} body{margin:0;font-family:var(--font-sans);background:var(--bg);color:var(--text)}
+html,body{overflow-x:clip}
 img,svg{max-width:100%}
 .sheetClose{display:none}
+.mobileBar{display:none}
+.burger{display:none}
+.navOverlay{display:none}
+.drawerClose{display:none}
+body.navLocked{overflow:hidden}
 .kwCards{display:none}
 input,select,textarea{font-family:inherit}
 input::placeholder,textarea::placeholder{color:#8a87b8}
@@ -66,7 +72,7 @@ td.num,th.num,.metricCard strong,.serpStats strong,.rankBig,.barVal,.sideFootCou
 .trends{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
 .trends h2{color:var(--text);font-size:1.05rem;margin:0 0 10px}
 .trendList{display:flex;flex-wrap:wrap;gap:8px}
-.trend{background:rgba(99,102,241,.20);color:#d9d5ff;border:1px solid rgba(139,92,246,.25);padding:7px 12px;font-size:.88rem;border-radius:999px}
+.trend{background:rgba(99,102,241,.20);color:#d9d5ff;border:1px solid rgba(139,92,246,.25);padding:7px 12px;font-size:.88rem;border-radius:999px;max-width:100%;overflow-wrap:anywhere;text-align:left}
 .trend span{color:var(--muted)}
 /* --- v5.1: topic news (Trending view) --- */
 .topicNews{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
@@ -113,6 +119,7 @@ button:hover{opacity:.92} button:disabled{opacity:.6}
 .filters input,.filters select{padding:9px;border:1px solid var(--line);border-radius:8px;background:var(--field);color:var(--text)}
 .filters input[type=number]{width:70px}
 .count{color:var(--muted);font-size:.9rem}
+.count,.quietNote,.emptyNote{overflow-wrap:anywhere}
 /* --- table (dense pro style) --- */
 .tableWrap{overflow:auto;max-height:72vh;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);margin-bottom:16px}
 table{width:100%;border-collapse:collapse;min-width:820px}
@@ -173,24 +180,27 @@ tbody tr:hover{background:rgba(251,191,36,.07)}
 .brief h2{color:var(--text);margin-top:0} .brief h3{color:var(--text);margin-bottom:4px}
 footer{color:var(--muted);font-size:.85rem;margin-top:28px}
 footer .disclaimer{font-weight:600;color:var(--text)}
-/* --- responsive: sidebar collapses to a top block with horizontal nav --- */
+/* --- responsive: on phones the sidebar is a slide-in drawer, opened from a
+       slim sticky mobile bar (hamburger + brand + sources-live dot) --- */
 @media (max-width:920px){
   .shell{display:flex;flex-direction:column}
-  .sidenav{position:sticky;top:0;z-index:50;height:auto;padding:12px;gap:8px}
-  .sideNav{flex-direction:row;overflow-x:auto;gap:8px;padding:6px 2px;scrollbar-width:none;-webkit-mask-image:linear-gradient(90deg,#000 93%,transparent 100%);mask-image:linear-gradient(90deg,#000 93%,transparent 100%)}
-  .sideNav::-webkit-scrollbar{display:none}
-  .navItem{width:auto;white-space:nowrap;min-height:44px;box-shadow:none;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:10px 16px;color:#d8d5f7}
-  .navItemMain{gap:8px}
-  .navItem.active{background:var(--amber);color:var(--indigo);border-color:var(--amber);box-shadow:none}
-  .navItem.active .navIcon{color:var(--indigo)}
-  .navItem.active .navCount{background:var(--indigo);color:var(--amber)}
-  .sideFootCount{align-items:center}
-  .sideFootCount::before{content:'';width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.75);flex:none}
-  .sideFootCount strong{font-size:1.05rem}
-  .navLabel{display:none}
-  .brandTag{display:none}
-  .sideFoot{display:flex;align-items:center;gap:10px;margin-top:2px;border-top:none;padding-top:4px}
-  .sideSources{display:none}
+  .mobileBar{display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:40;background:#12102f;border-bottom:1px solid rgba(139,92,246,.30);box-shadow:0 14px 34px -26px rgba(139,92,246,.85);padding:8px 12px}
+  .burger{display:inline-flex;align-items:center;justify-content:center;width:44px;height:44px;min-width:44px;padding:0;background:rgba(255,255,255,.06);color:#eceaff;border:1px solid rgba(255,255,255,.14);border-radius:10px;flex:none}
+  .burger:hover{background:rgba(255,255,255,.12);opacity:1}
+  .mobileBrand{display:flex;align-items:center;gap:9px;min-width:0}
+  .mobileBrand .brandMark{width:32px;height:32px;border-radius:8px;font-size:.78rem}
+  .mobileBrandName{font-family:var(--font-display);font-weight:700;font-size:1rem;color:#fff;white-space:nowrap}
+  .liveDot{margin-left:auto;display:inline-flex;align-items:center;gap:7px;flex:none}
+  .liveDot i{width:9px;height:9px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.75);flex:none}
+  .liveDot.partial i{background:var(--amber);box-shadow:0 0 8px rgba(251,191,36,.75)}
+  .liveDot span{font-size:.78rem;color:#b9b5e6;font-weight:600}
+  .sidenav{position:fixed;top:0;left:0;z-index:90;width:min(300px,84vw);height:100vh;height:100dvh;transform:translateX(-105%);visibility:hidden;transition:transform .24s ease,visibility 0s linear .24s;box-shadow:24px 0 48px -24px rgba(2,0,16,.85)}
+  .sidenav.open{transform:translateX(0);visibility:visible;transition:transform .24s ease,visibility 0s linear 0s}
+  .drawerClose{display:inline-flex;align-items:center;justify-content:center;position:absolute;top:10px;right:10px;width:44px;height:44px;padding:0;background:rgba(255,255,255,.06);color:#eceaff;border:1px solid rgba(255,255,255,.14);border-radius:10px;z-index:2}
+  .drawerClose:hover{background:rgba(255,255,255,.12);opacity:1}
+  .navOverlay{display:block;position:fixed;inset:0;z-index:85;background:rgba(4,2,18,.62);opacity:0;visibility:hidden;pointer-events:none;transition:opacity .24s ease,visibility 0s linear .24s}
+  .navOverlay.open{opacity:1;visibility:visible;pointer-events:auto;transition:opacity .24s ease,visibility 0s linear 0s}
+  .navItem{min-height:44px}
   .topbar{position:static;padding:12px}
   .content{padding:14px 12px 40px}
   .metricGrid{grid-template-columns:repeat(2,1fr)}
@@ -252,6 +262,7 @@ footer .disclaimer{font-weight:600;color:var(--text)}
   .kwActions .miniBtn,.kwActions .saveBtn{min-height:44px;padding:10px 16px;font-size:.9rem}
   /* gap table: two columns fit the screen, no sideways scroll */
   .gapTableWrap table{min-width:0}
+  .gapTableWrap td,.gapTableWrap th{overflow-wrap:anywhere}
   /* drawers (SERP / interest / rank) and the brief become full-screen sheets */
   .drawer,.brief{position:fixed;inset:0;z-index:80;overflow-y:auto;overscroll-behavior:contain;border-radius:0;box-shadow:none;margin:0;padding:0 16px calc(24px + env(safe-area-inset-bottom))}
   .drawerHead{position:sticky;top:0;background:var(--card);padding:14px 0 10px;z-index:2}

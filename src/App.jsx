@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 const API = import.meta.env.VITE_API_BASE || '/api'
 const COUNTRIES = [
@@ -104,12 +104,46 @@ export default function App() {
   const [newsTopic, setNewsTopic] = useState('')
   const [newsData, setNewsData] = useState(null)
   const [newsLoading, setNewsLoading] = useState(false)
+  // phone drawer sidebar (<=920px): always starts closed, never persisted
+  const [navOpen, setNavOpen] = useState(false)
+  const [isPhone, setIsPhone] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 920px)').matches)
+  const burgerRef = useRef(null)
+  const closeNavRef = useRef(null)
+  const sidenavRef = useRef(null)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
   useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
   useEffect(() => { localStorage.setItem('kw-saved', JSON.stringify(saved)) }, [saved])
   useEffect(() => { try { localStorage.setItem('kw-country', country) } catch {} }, [country])
   useEffect(() => { try { localStorage.setItem('kw-rank-domain', rankDomain) } catch {} }, [rankDomain])
+
+  // Phone drawer: track the <=920px breakpoint; growing past it closes the drawer.
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 920px)')
+    const onChange = e => { setIsPhone(e.matches); if (!e.matches) setNavOpen(false) }
+    mq.addEventListener('change', onChange)
+    return () => mq.removeEventListener('change', onChange)
+  }, [])
+  // While the drawer is open: lock body scroll and move focus to its close
+  // button; while it is closed on a phone, keep it inert (unreachable).
+  useEffect(() => {
+    document.body.classList.toggle('navLocked', navOpen)
+    if (sidenavRef.current) sidenavRef.current.inert = isPhone && !navOpen
+    if (navOpen) closeNavRef.current?.focus()
+    return () => document.body.classList.remove('navLocked')
+  }, [navOpen, isPhone])
+  // ESC closes the drawer.
+  useEffect(() => {
+    if (!navOpen) return
+    const onKey = e => { if (e.key === 'Escape') closeNav() }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [navOpen, isPhone])
+
+  function closeNav() {
+    setNavOpen(false)
+    if (isPhone) burgerRef.current?.focus()
+  }
 
   async function doResearch(s, ctry) {
     setError(''); setBrief(null); setSerp(null); setInterest(null); setSelected([])
@@ -353,7 +387,20 @@ export default function App() {
 
   return (
     <div className="shell">
-      <aside className="sidenav">
+      <div className="mobileBar">
+        <button type="button" className="burger" ref={burgerRef} aria-label="Open menu" aria-expanded={navOpen} aria-controls="sidenav" onClick={() => setNavOpen(true)}>
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7" /><line x1="4" y1="12" x2="20" y2="12" /><line x1="4" y1="17" x2="20" y2="17" /></svg>
+        </button>
+        <div className="mobileBrand">
+          <div className="brandMark" aria-hidden="true">KR</div>
+          <span className="mobileBrandName">Keyword Research</span>
+        </div>
+        <span className={sources.length && liveCount < sources.length ? 'liveDot partial' : 'liveDot'} role="img" aria-label={sources.length ? `${liveCount} of ${sources.length} sources live` : 'Sources status loading'} title={sources.length ? `${liveCount}/${sources.length} sources live` : 'Sources status loading'}><i aria-hidden="true" /><span>{sources.length ? `${liveCount}/${sources.length}` : '…'}</span></span>
+      </div>
+      <aside className={navOpen ? 'sidenav open' : 'sidenav'} id="sidenav" ref={sidenavRef} aria-hidden={isPhone && !navOpen ? true : undefined}>
+        <button type="button" className="drawerClose" ref={closeNavRef} aria-label="Close menu" onClick={closeNav}>
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+        </button>
         <div className="brand">
           <div className="brandMark" aria-hidden="true">KR</div>
           <div className="brandText">
@@ -365,19 +412,20 @@ export default function App() {
         <p className="brandNote">No fake volume — scores are estimates from free signals.</p>
         <nav className="sideNav" aria-label="Primary">
           <p className="navLabel">Tools</p>
-          <button type="button" className={mode === 'research' && !showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && !showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(false) }}><span className="navItemMain"><NavGlyph name="research" />Research</span></button>
-          <button type="button" className={mode === 'bulk' ? 'navItem active' : 'navItem'} aria-current={mode === 'bulk' ? 'page' : undefined} onClick={() => setMode('bulk')}><span className="navItemMain"><NavGlyph name="bulk" />Bulk Analysis</span></button>
-          <button type="button" className={mode === 'rank' ? 'navItem active' : 'navItem'} aria-current={mode === 'rank' ? 'page' : undefined} onClick={() => setMode('rank')}><span className="navItemMain"><NavGlyph name="rank" />Rank Checker</span></button>
-          <button type="button" className={mode === 'gap' ? 'navItem active' : 'navItem'} aria-current={mode === 'gap' ? 'page' : undefined} onClick={() => setMode('gap')}><span className="navItemMain"><NavGlyph name="gap" />Content Gap</span></button>
-          <button type="button" className={mode === 'research' && showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(true) }}><span className="navItemMain"><NavGlyph name="saved" />Saved Keywords</span> <span className="navCount">{saved.length}</span></button>
+          <button type="button" className={mode === 'research' && !showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && !showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(false); closeNav() }}><span className="navItemMain"><NavGlyph name="research" />Research</span></button>
+          <button type="button" className={mode === 'bulk' ? 'navItem active' : 'navItem'} aria-current={mode === 'bulk' ? 'page' : undefined} onClick={() => { setMode('bulk'); closeNav() }}><span className="navItemMain"><NavGlyph name="bulk" />Bulk Analysis</span></button>
+          <button type="button" className={mode === 'rank' ? 'navItem active' : 'navItem'} aria-current={mode === 'rank' ? 'page' : undefined} onClick={() => { setMode('rank'); closeNav() }}><span className="navItemMain"><NavGlyph name="rank" />Rank Checker</span></button>
+          <button type="button" className={mode === 'gap' ? 'navItem active' : 'navItem'} aria-current={mode === 'gap' ? 'page' : undefined} onClick={() => { setMode('gap'); closeNav() }}><span className="navItemMain"><NavGlyph name="gap" />Content Gap</span></button>
+          <button type="button" className={mode === 'research' && showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(true); closeNav() }}><span className="navItemMain"><NavGlyph name="saved" />Saved Keywords</span> <span className="navCount">{saved.length}</span></button>
           <p className="navLabel">Discover</p>
-          <button type="button" className={mode === 'trending' ? 'navItem active' : 'navItem'} aria-current={mode === 'trending' ? 'page' : undefined} onClick={() => setMode('trending')}><span className="navItemMain"><NavGlyph name="trending" />Trending Now</span></button>
+          <button type="button" className={mode === 'trending' ? 'navItem active' : 'navItem'} aria-current={mode === 'trending' ? 'page' : undefined} onClick={() => { setMode('trending'); closeNav() }}><span className="navItemMain"><NavGlyph name="trending" />Trending Now</span></button>
         </nav>
         <div className="sideFoot">
           <p className="sideFootCount"><strong>{sources.length ? `${liveCount}/${sources.length}` : '…'}</strong><span>Sources live</span></p>
           {sources.length > 0 && <p className="sideSources">Sources: {sources.map(s => `${s.name}: ${s.live ? 'live ✓' : 'down ✗'}`).join(' · ')}</p>}
         </div>
       </aside>
+      <div className={navOpen ? 'navOverlay open' : 'navOverlay'} onClick={closeNav} aria-hidden="true" />
       <div className="main">
         <div className="topbar">
           <div className="topTitle">
