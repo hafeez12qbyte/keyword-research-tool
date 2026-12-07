@@ -18,6 +18,20 @@ function Sparkline({ values }) {
   )
 }
 
+function relTime(iso) {
+  if (!iso) return ''
+  const then = Date.parse(iso)
+  if (Number.isNaN(then)) return iso
+  const mins = Math.max(0, Math.round((Date.now() - then) / 60000))
+  if (mins < 1) return 'just now'
+  if (mins < 60) return `${mins}m ago`
+  const hrs = Math.round(mins / 60)
+  if (hrs < 24) return `${hrs}h ago`
+  const days = Math.round(hrs / 24)
+  if (days < 30) return `${days}d ago`
+  return new Date(then).toLocaleDateString()
+}
+
 function Bar({ value, tone }) {
   return (
     <span className="barWrap">
@@ -69,6 +83,10 @@ export default function App() {
   const [gapUrl, setGapUrl] = useState('')
   const [gapData, setGapData] = useState(null)
   const [gapLoading, setGapLoading] = useState(false)
+  // v5.1 state — topic news (Trending view)
+  const [newsTopic, setNewsTopic] = useState('')
+  const [newsData, setNewsData] = useState(null)
+  const [newsLoading, setNewsLoading] = useState(false)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
   useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
@@ -202,6 +220,19 @@ export default function App() {
       setGapData(d)
     } catch (err) { setError(err.message || 'Content gap check failed') }
     setGapLoading(false)
+  }
+
+  async function doNews(e) {
+    e.preventDefault(); setError('')
+    const t = newsTopic.trim()
+    if (!t) { setError('Enter a topic to get its latest news.'); return }
+    setNewsLoading(true); setNewsData(null)
+    try {
+      const r = await fetch(`${API}/topicnews`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: t, country }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'News lookup failed')
+      setNewsData(d)
+    } catch (err) { setError(err.message || 'News lookup failed') }
+    setNewsLoading(false)
   }
 
   async function doBulk() {
@@ -345,6 +376,28 @@ export default function App() {
             </div>
           </div>
         )}
+
+      {mode === 'trending' && <section className="topicNews">
+        <h2>Topic News</h2>
+        <form onSubmit={doNews} className="newsForm">
+          <input value={newsTopic} onChange={e => setNewsTopic(e.target.value)} placeholder="Topic, e.g. ai tools" aria-label="News topic" />
+          <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
+            {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+          </select>
+          <button type="submit" disabled={newsLoading}>{newsLoading ? 'Fetching…' : 'Get news'}</button>
+        </form>
+        {newsLoading && <p className="loading">Fetching the latest headlines…</p>}
+        {newsData && !newsData.available && <p className="quietNote">Topic news is unavailable right now — try again shortly.</p>}
+        {newsData && newsData.available && <>
+          {newsData.items.length > 0 ? <ul className="newsList">{newsData.items.map(n => (
+            <li key={n.link}>
+              <a href={n.link} target="_blank" rel="noreferrer">{n.title}</a>
+              <span className="newsMeta">{[n.source, relTime(n.published)].filter(Boolean).join(' • ')}</span>
+            </li>))}
+          </ul> : <p className="emptyNote">No news found for this topic.</p>}
+          <p className="quietNote">{newsData.note}</p>
+        </>}
+      </section>}
 
       {(mode === 'research' || mode === 'trending') && trends.length > 0 && <section className="trends">
         <h2>Trending in the US today</h2>
@@ -579,7 +632,7 @@ export default function App() {
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
       <footer>
-        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · US daily trends via Google Trends RSS · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
+        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · US daily trends via Google Trends RSS · topic news via Google News RSS (Bing News fallback) · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
         <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
         <p className="disclaimer">Rank positions, content gaps and Wikipedia views are live public signals at check time — still not measured search volume/CPC.</p>
       </footer>

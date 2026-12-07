@@ -23,17 +23,20 @@ v5 additions (2026-12-07):
  - POST /api/rank: rank checker. Bing SERP pages 1-5 (first= pagination, ~top 50, stop early when found) scanned for the target domain (exact host or any subdomain). 10/min rate limit, 10-min cache. Fail soft when Bing blocks.
  - POST /api/gap: competitor content-gap (lite). Fetches a competitor's sitemap behind a strict SSRF guard stack (see _assert_public_url: http/https only, no IP-literal hosts, DNS resolution checked — ANY private/loopback/link-local/reserved address rejects the URL, re-validated on every redirect, max 3 redirects, ports 80/443 only, 2 MB per file, XML/text content types only). Topics are derived from URL slugs; a topic is a gap when the existing covered-matcher finds no matching own post. 6/min rate limit. This is the ONLY endpoint that fetches a user-supplied URL, and only through that guard stack (the v3 note "no user-supplied URL is ever fetched" applied to v1-v4; v5 supersedes it for this endpoint only). Known residual: DNS is re-resolved by the HTTP client at connect time, so a hostile DNS could in theory rebind between check and connect (TOCTOU) — accepted and documented in the README; the response is only ever parsed as a sitemap, never rendered.
  - POST /api/wikiviews: REAL Wikipedia demand signal — monthly pageviews of the matching English Wikipedia article from the official Wikimedia REST API, last 12 complete months. Labelled everywhere "Wikipedia article views — a demand signal, not search volume". 20/min rate limit, 6h cache, fail soft.
+v5.1 addition (2026-12-07):
+ - POST /api/topicnews: latest headlines for an ARBITRARY topic (the news half of the Topic Trends idea; the Wikipedia-trend and related-searches halves were explicitly left out), shown at the top of the Trending view. Primary source Google News RSS search, fallback Bing News RSS (whose item links are http://www.bing.com/news/apiclick.aspx redirectors — the real publisher URL is unwrapped from the url= parameter before validation, the same treatment as _bing_real_url for SERP redirectors). The topic is ONLY ever a query parameter sent to these two fixed hosts — no user-supplied URL is fetched, so no SSRF guard stack is needed here (that remains unique to /api/gap). Links are validated before anything is returned: Google items must be https on news.google.com exactly; Bing items must be https after unwrapping. Parsed with the same defensive _parse_xml (size cap + DOCTYPE/ENTITY rejection). 20/min rate limit, 15-min cache of successful results, fail soft: both engines failing yields HTTP 200 {"available": false, "engine": null}. Headlines are a freshness signal for the topic — not search volume, not a ranking.
 """
 import asyncio, base64, datetime, html as html_lib, ipaddress, json, os, re, socket, ssl, time
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, unquote, urljoin, urlparse
+from email.utils import parsedate_to_datetime
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Keyword Research API", version="5.0.0")
+app = FastAPI(title="Keyword Research API", version="5.1.0")
 # SECURITY: no CORS middleware at all. The frontend is same-origin in production
 # (Vercel serves the SPA and /api from one origin) and local dev goes through the
 # Vite proxy, so no cross-origin access is needed — browsers get no
@@ -43,7 +46,7 @@ app = FastAPI(title="Keyword Research API", version="5.0.0")
 # Serverless caveat: on Vercel each function instance keeps its own counters, so
 # this is best-effort throttling per instance, not a global quota (see README).
 RL_WINDOW=60.0
-RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20}  # requests per window per IP
+RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20,"/api/topicnews":20}  # requests per window per IP
 MAX_BODY_BYTES=16384
 _rl_hits={}
 def _client_ip(request):
@@ -1406,4 +1409,146 @@ async def wikiviews(body: WikiViewsIn):
     async with _new_client() as client:
         data=await fetch_wikiviews(client, kw)
     _wikiviews_cache[key]={"at":now,"data":data}
+    return data
+
+# ================= v5.1: topic news (Trending view) =================
+# Latest headlines for ANY topic the user types — Google News RSS search
+# first, Bing News RSS as fallback. The topic is ONLY ever a query parameter
+# sent to these two fixed hosts; no user-supplied URL is fetched, so unlike
+# /api/gap this endpoint needs no SSRF guard stack. Headlines are a
+# freshness signal for the topic — not search volume, not a ranking.
+# Google News locale mapping per supported country (all served in English):
+# hl = "en-<CODE>" (en-US, en-GB, en-PK, en-IN, en-AE, en-CA, en-AU),
+# gl = <CODE>, ceid = "<CODE>:en".
+TOPICNEWS_CACHE_TTL=900.0
+NEWS_TIMEOUT=8.0
+NEWS_MAX_ITEMS=12
+_topicnews_cache={}
+
+def news_locale(code):
+    code=country_code(code)
+    return f"en-{code}", code, f"{code}:en"
+
+def _news_iso(raw):
+    # RSS pubDate is RFC 822 ("Mon, 07 Dec 2026 10:00:00 GMT"); normalise to
+    # ISO-8601 UTC for the frontend. Unparseable -> None (the item is kept).
+    if not raw: return None
+    try: dt=parsedate_to_datetime(str(raw).strip())
+    except Exception: return None
+    if dt is None: return None
+    if dt.tzinfo is None: dt=dt.replace(tzinfo=datetime.timezone.utc)
+    return dt.astimezone(datetime.timezone.utc).isoformat().replace("+00:00","Z")
+
+def _split_source_suffix(title):
+    # "Headline - Publisher Name" -> ("Headline", "Publisher Name"). Only a
+    # short trailing segment counts as a source; anything else stays whole.
+    head, sep, tail=title.rpartition(" - ")
+    if sep and head.strip() and 0<len(tail.strip())<=80:
+        return head.strip(), tail.strip()
+    return title, None
+
+def _item_source(item):
+    # Google News carries a plain <source> child; Bing News uses a
+    # namespaced <News:Source> whose namespace URI varies per query, so
+    # fall back to matching on the local tag name.
+    src=(item.findtext("source") or "").strip()
+    if src: return src
+    for child in item:
+        if child.tag.rsplit("}",1)[-1].lower()=="source" and child.text:
+            return child.text.strip()
+    return ""
+
+def _bing_news_real_url(href):
+    # Bing News item links are http://www.bing.com/news/apiclick.aspx
+    # redirectors carrying the real publisher URL in the url= parameter;
+    # unwrap it (the same treatment _bing_real_url gives SERP redirectors).
+    # The caller still validates the unwrapped URL like any other link.
+    try:
+        u=urlparse(href)
+        if (u.hostname or "") in ("www.bing.com","bing.com"):
+            for part in u.query.split("&"):
+                if part.startswith("url="):
+                    real=unquote(part[4:])
+                    if real.startswith("http"): return real
+    except Exception:
+        pass
+    return href
+
+def _news_link_ok(link, engine):
+    # Feed content is untrusted: a link is only ever returned when it is
+    # https — and for Google results it must sit on news.google.com itself
+    # (Bing items point straight at publishers once unwrapped).
+    try: u=urlparse(link)
+    except Exception: return False
+    if u.scheme!="https" or not u.hostname: return False
+    if engine=="google": return u.hostname=="news.google.com"
+    return True
+
+def parse_news_items(xml_text, engine, limit=NEWS_MAX_ITEMS):
+    # Same defensive parsing as every other feed here (_parse_xml rejects
+    # oversized payloads and DOCTYPE/ENTITY declarations).
+    root=_parse_xml(xml_text)
+    if root is None: return []
+    out=[]; seen=set(); scanned=0
+    for item in root.iter("item"):
+        if len(out)>=limit or scanned>=MAX_FEED_ITEMS: break
+        scanned+=1
+        title=" ".join((item.findtext("title") or "").split())
+        link=(item.findtext("link") or "").strip()
+        if not title or not link: continue
+        if engine=="bing": link=_bing_news_real_url(link)
+        if link in seen or not _news_link_ok(link, engine): continue
+        source=_item_source(item)
+        if not source:
+            title, source=_split_source_suffix(title)
+        elif title.endswith(" - "+source):
+            title=title[:-(len(source)+3)].strip()
+        if not title: continue
+        seen.add(link)
+        out.append({"title":title,"source":source or "","published":_news_iso(item.findtext("pubDate")),"link":link})
+    return out
+
+async def fetch_topic_news(client, topic, code):
+    hl, gl, ceid=news_locale(code)
+    try:
+        r=await client.get("https://news.google.com/rss/search",
+                           params={"q":topic,"hl":hl,"gl":gl,"ceid":ceid},
+                           headers=UA, timeout=NEWS_TIMEOUT)
+        if r.status_code==200 and len(r.content)<=MAX_FEED_BYTES:
+            items=parse_news_items(r.text, "google")
+            if items:
+                return {"topic":topic,"country":code,"available":True,"engine":"google","items":items,
+                        "note":"Latest headlines for this topic from Google News — a freshness signal, not search volume."}
+    except Exception:
+        pass
+    try:
+        r=await client.get("https://www.bing.com/news/search",
+                           params={"q":topic,"format":"rss"},
+                           headers=UA, timeout=NEWS_TIMEOUT)
+        if r.status_code==200 and len(r.content)<=MAX_FEED_BYTES:
+            items=parse_news_items(r.text, "bing")
+            if items:
+                return {"topic":topic,"country":code,"available":True,"engine":"bing","items":items,
+                        "note":"Latest headlines for this topic from Bing News — a freshness signal, not search volume."}
+    except Exception:
+        pass
+    return {"topic":topic,"country":code,"available":False,"engine":None,"items":[],
+            "note":"Topic news is unavailable right now — try again shortly."}
+
+class TopicNewsIn(BaseModel):
+    topic: str
+    country: str = "US"
+
+@app.post("/api/topicnews")
+async def topicnews(body: TopicNewsIn):
+    topic=" ".join(body.topic.strip().split())
+    if not topic: raise HTTPException(status_code=400, detail="Enter a topic to get its latest news.")
+    if len(topic)>100: raise HTTPException(status_code=400, detail="Topic is too long (max 100 characters).")
+    code=country_code(body.country)
+    key=(topic.lower(), code); now=time.time()
+    cached=_topicnews_cache.get(key)
+    if cached and now-cached["at"]<TOPICNEWS_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        data=await fetch_topic_news(client, topic, code)
+    if data.get("available"): _topicnews_cache[key]={"at":now,"data":data}
     return data

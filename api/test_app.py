@@ -974,3 +974,107 @@ def test_v5_reddit_parser_and_failsoft():
     assert asyncio.run(_m.fetch_reddit(blocked, "ai tools"))==[]
     ratelimited=_StubClient(_Resp(429, None))
     assert asyncio.run(_m.fetch_reddit(ratelimited, "ai tools"))==[]
+
+# ================= v5.1: topic news =================
+GOOGLE_NEWS_RSS="""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<item><title>Big AI launch shakes the market - NPR</title><link>https://news.google.com/rss/articles/AAA1?oc=5</link><pubDate>Mon, 07 Dec 2026 10:00:00 GMT</pubDate><source url="https://www.npr.org">NPR</source></item>
+<item><title>Freelancers adopt new ai tools - TechDaily</title><link>https://news.google.com/rss/articles/BBB2?oc=5</link><pubDate>Sun, 06 Dec 2026 08:30:00 GMT</pubDate></item>
+<item><title>Insecure mirror story - Sketchy</title><link>http://news.google.com/rss/articles/CCC3?oc=5</link><pubDate>Sun, 06 Dec 2026 07:00:00 GMT</pubDate><source url="https://sketchy.example">Sketchy</source></item>
+<item><title>Off-host story - Evil</title><link>https://evil.example.com/rss/articles/DDD4</link><pubDate>Sun, 06 Dec 2026 06:00:00 GMT</pubDate><source url="https://evil.example.com">Evil</source></item>
+</channel></rss>"""
+
+BING_NEWS_RSS="""<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:News="https://www.bing.com/news/search?q=ai+tools&amp;format=rss"><channel>
+<item><title>The best AI tools of 2026</title><link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;aid=&amp;tid=abc&amp;url=https%3a%2f%2fwww.digitaltrends.com%2fcomputing%2fbest-ai-tools%2f&amp;c=123</link><pubDate>Wed, 14 Oct 2026 07:00:00 GMT</pubDate><News:Source>Digital Trends</News:Source></item>
+<item><title>Plain http publisher piece</title><link>http://www.bing.com/news/apiclick.aspx?ref=FexRss&amp;url=http%3a%2f%2foldsite.example.com%2fstory&amp;c=9</link><pubDate>Tue, 13 Oct 2026 07:00:00 GMT</pubDate></item>
+<item><title>Chipmakers race ahead - Wire Service</title><link>https://www.reuters.com/technology/chips-race/</link><pubDate>Mon, 07 Dec 2026 09:15:00 GMT</pubDate></item>
+</channel></rss>"""
+
+EMPTY_NEWS_RSS="""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>none</title></channel></rss>"""
+
+def test_v51_topicnews_google_fixture_parse():
+    items=_m.parse_news_items(GOOGLE_NEWS_RSS, "google")
+    # http:// link and non-Google host are both dropped; 2 valid items remain.
+    assert len(items)==2, items
+    assert items[0]=={"title":"Big AI launch shakes the market","source":"NPR",
+                      "published":"2026-12-07T10:00:00Z","link":"https://news.google.com/rss/articles/AAA1?oc=5"}
+    # No <source> element: the source comes from the title suffix, which is stripped.
+    assert items[1]["title"]=="Freelancers adopt new ai tools" and items[1]["source"]=="TechDaily"
+    assert items[1]["published"]=="2026-12-06T08:30:00Z"
+    assert _m._news_iso("not a date") is None and _m._news_iso("") is None
+    assert _m.parse_news_items("<rss><channel><item>", "google")==[]
+
+def test_v51_topicnews_bing_fixture_parse():
+    items=_m.parse_news_items(BING_NEWS_RSS, "bing")
+    # The http-publisher item is dropped after unwrapping; 2 valid items remain.
+    assert len(items)==2, items
+    assert items[0]["title"]=="The best AI tools of 2026"
+    assert items[0]["source"]=="Digital Trends"  # namespaced <News:Source>
+    assert items[0]["link"]=="https://www.digitaltrends.com/computing/best-ai-tools/"  # apiclick redirector unwrapped
+    assert items[0]["published"]=="2026-10-14T07:00:00Z"
+    assert items[1]["title"]=="Chipmakers race ahead" and items[1]["source"]=="Wire Service"
+    assert items[1]["link"]=="https://www.reuters.com/technology/chips-race/"
+
+def test_v51_topicnews_locale_mapping():
+    assert _m.news_locale("US")==("en-US","US","US:en")
+    assert _m.news_locale("pk")==("en-PK","PK","PK:en")
+    assert _m.news_locale("GB")==("en-GB","GB","GB:en")
+    assert _m.news_locale("XX")==("en-US","US","US:en")  # unknown -> US
+
+class _NewsStub:
+    def __init__(self, google_resp, bing_resp):
+        self._g=google_resp; self._b=bing_resp; self.calls=[]
+    async def get(self, url, **kw):
+        if "news.google.com" in url: self.calls.append("google"); return self._g
+        if "bing.com" in url: self.calls.append("bing"); return self._b
+        return _Resp(404, None)
+
+def test_v51_topicnews_fallback_order():
+    # Google errors -> Bing serves, and Google was tried first.
+    stub=_NewsStub(_Resp(500, None), _Resp(200, None, BING_NEWS_RSS))
+    out=asyncio.run(_m.fetch_topic_news(stub, "ai tools", "US"))
+    assert stub.calls==["google","bing"] and out["available"] is True and out["engine"]=="bing" and len(out["items"])==2
+    # Google answers but with zero usable items -> Bing serves.
+    stub2=_NewsStub(_Resp(200, None, EMPTY_NEWS_RSS), _Resp(200, None, BING_NEWS_RSS))
+    out2=asyncio.run(_m.fetch_topic_news(stub2, "ai tools", "US"))
+    assert stub2.calls==["google","bing"] and out2["engine"]=="bing"
+    # Google serves -> Bing is never called.
+    stub3=_NewsStub(_Resp(200, None, GOOGLE_NEWS_RSS), _Resp(500, None))
+    out3=asyncio.run(_m.fetch_topic_news(stub3, "ai tools", "US"))
+    assert stub3.calls==["google"] and out3["engine"]=="google" and len(out3["items"])==2
+    # Both fail -> fail soft with engine null, still a well-formed payload.
+    stub4=_NewsStub(_Resp(503, None), _Resp(500, None))
+    out4=asyncio.run(_m.fetch_topic_news(stub4, "ai tools", "US"))
+    assert out4["available"] is False and out4["engine"] is None and out4["items"]==[]
+
+def test_v51_topicnews_endpoint_and_cache(monkeypatch):
+    calls=[]
+    async def fake_tn(client, topic, code):
+        calls.append((topic, code))
+        return {"topic":topic,"country":code,"available":True,"engine":"google",
+                "items":[{"title":"H","source":"S","published":"2026-12-07T10:00:00Z","link":"https://news.google.com/x"}],"note":"n"}
+    monkeypatch.setattr(_m, "fetch_topic_news", fake_tn)
+    _m._topicnews_cache.clear(); _m._rl_hits.clear()
+    r1=client.post("/api/topicnews", json={"topic":"ai tools"})
+    assert r1.status_code==200 and r1.json()["engine"]=="google" and r1.json()["available"] is True
+    r2=client.post("/api/topicnews", json={"topic":"AI Tools"})  # same lowercased cache key
+    assert r2.status_code==200 and r2.json()==r1.json() and len(calls)==1  # cache hit: no second upstream call
+    r3=client.post("/api/topicnews", json={"topic":"ai tools","country":"GB"})
+    assert r3.status_code==200 and len(calls)==2 and r3.json()["country"]=="GB"
+    assert client.post("/api/topicnews", json={"topic":"a"*101}).status_code in (400,422)
+    assert client.post("/api/topicnews", json={"topic":"   "}).status_code in (400,422)
+    assert client.post("/api/topicnews", json={}).status_code==422
+    _m._rl_hits.clear()
+
+def test_v51_topicnews_rate_limit(monkeypatch):
+    async def fake_tn(client, topic, code):
+        return {"topic":topic,"country":code,"available":False,"engine":None,"items":[],"note":"mocked"}
+    monkeypatch.setattr(_m, "fetch_topic_news", fake_tn)
+    _m._rl_hits.clear(); _m._topicnews_cache.clear()
+    hdr={"X-Forwarded-For":"203.0.113.91"}
+    codes=[client.post("/api/topicnews", json={"topic":"ai tools"}, headers=hdr).status_code for _ in range(21)]
+    assert codes[:20]==[200]*20, codes
+    assert codes[20]==429, codes
+    _m._rl_hits.clear()
