@@ -357,7 +357,7 @@ export default function App() {
         <tr key={r.keyword}>
           <td className="selCol"><input type="checkbox" checked={selected.includes(r.keyword)} onChange={() => toggleSelect(r.keyword)} aria-label={`Select ${r.keyword} for interest comparison`} /></td>
           <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
-            {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
+            {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}</td>
           <td className="srcCell">{r.sources.join(', ')}</td>
           <td><span className="pill pillType">{r.type}</span></td>
           <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
@@ -384,7 +384,7 @@ export default function App() {
         </div>
         <div className="kwCardKwRow">
           <button className="kw kwCardKw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
-          {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+          {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}
         </div>
         <div className="kwMetrics">
           <div className="kwMetric"><span>Opportunity</span><Bar value={r.opportunity_score} tone="barOpp" /></div>
@@ -561,7 +561,7 @@ export default function App() {
           <div className="oppCards">{topOpps.map(r => (
             <article key={r.keyword} className="oppCard">
               <button className="kw oppKw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
-              {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+              {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}
               <div className="oppMeta"><span className="badge">{r.opportunity_score}</span><span className="oppCluster">{r.cluster}</span></div>
               <label className="barLabel">Difficulty (est.)</label><Bar value={r.difficulty} tone="barDiff" />
               <label className="barLabel">Opportunity</label><Bar value={r.opportunity_score} tone="barOpp" />
@@ -677,7 +677,7 @@ export default function App() {
           <tbody>{bulkRows.map(r => (
             <tr key={r.keyword}>
               <td><span className="kwText">{r.keyword}</span>
-                {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
+                {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}</td>
               <td className="num">{r.variant_count}</td><td className="num">{r.question_count}</td>
               <td><span className="pill pillType">{r.type}</span></td>
               <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
@@ -695,7 +695,7 @@ export default function App() {
             </div>
             <div className="kwCardKwRow">
               <span className="kwText kwCardKwText">{r.keyword}</span>
-              {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+              {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}
             </div>
             <div className="kwMetrics">
               <div className="kwMetric"><span>Opportunity</span><Bar value={r.opportunity_score} tone="barOpp" /></div>
