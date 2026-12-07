@@ -1142,3 +1142,139 @@ def test_v51_topicnews_rate_limit(monkeypatch):
     assert codes[:20]==[200]*20, codes
     assert codes[20]==429, codes
     _m._rl_hits.clear()
+
+
+# ---------------- v5.4 tests: topic trend + SERP extras (network mocked) ----------------
+# BING_SERP_CAPTURED is a VERBATIM excerpt of the results area of the page
+# Bing actually served this app's fetcher for "ai tools" on 2026-12-07
+# (two real b_algo blocks + pagination + the empty #b_context rail). It
+# contains NO related-searches or People-Also-Ask block — that absence is
+# the live evidence the extractors are tested against below.
+BING_SERP_CAPTURED = '<ol id="b_results" class="sb_results"><li class="b_algo" data-id iid=SERP.5293><link rel="stylesheet" href="https://r.bing.com/rp/vlzlb9l5G2c23fVqamzc_M4u4oI.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/zmBd2UCUPQFUbcfurW-YtgcjL-Q.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/FNdYfmGphggooOk7yUVKTCZJsmw.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/TvuZueBh7rbuYeyAFALlljn8Vyk.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/vTcfIG8Y7IfykMPRiyz4591fU5M.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/USBppf5zlAv5Q2LBo81cHU2Qd9g.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/se8PXLl8RCxbC_NP6qaL7k_67p8.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/1CjKDb3xRPaGpa43TUy6iy7xNZc.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/33-CpS25Z6MwiJRTFTioH1M5gUw.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/4wldoLQejKmgWpY64MrJ-TXyFdQ.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/VTSueAlROYDObHZQplYjr1WLw1E.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/wsdESPLCxy1ZYSHNAdsGFqksXR4.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/YOyKNb9NkH0tFJWsIcDl09fgUPI.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/JwO8973_vO41dbX3--08T1KG73g.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/fsb3HATq5I3NvvnMuS-r7EOoctY.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/vp58XrHzBM_DzT7hRyFp0n9K38c.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/akSrtLuIW3v6D_j4uDD1lN9vC44.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/D_TlUuoXi6TBx56AFo0O6oAN064.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/HR6EOv-MPnoSToImfYAf4HLOTsE.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/XDFYXIqMDzFKCvOGL0cs9belLz0.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/bpeNABcEbw29w0NC4GS46U3lPL4.gz.css" type="text/css"/><link rel="stylesheet" href="https://r.bing.com/rp/qEbE30-VOnc3Q8P0zqAerYXg6NM.gz.css" type="text/css"/><div class="b_tpcn"><a class="tilk" aria-label="free.ai" RedirectUrl="" tabindex="-1" target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=c32e45f891bd21bc42cfa1528488ff02c8900495b185eb018def9209d64341c1JmltdHM9MTc5NjYwMTYwMA&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=3fa119a5-0670-6dd0-3d8a-018d076a6c0a&amp;u=a1aHR0cHM6Ly9mcmVlLmFpL3Rvb2xzLw&amp;ntb=1" h="ID=SERP,5127.1"><div class="tpic"><div class="wr_fav" data-priority="2"><div class="cico siteicon" style="width:32px;height:32px;"><div class="rms_iac" style="height:32px;line-height:32px;width:32px;" data-height="32" data-width="32" data-alt="Global web icon" data-class="rms_img" data-src="//th.bing.com/th/id/ODLS.A2450BEC-5595-40BA-9F13-D9EC6AB74B9F?w=32&amp;h=32&amp;qlt=90&amp;pcl=fffffa&amp;o=6&amp;pid=1.2"></div></div></div></div><div class="tptxt"><div class="tptt">free.ai</div><div class="tpmeta"><div class="b_attribution" tabindex="-1"><cite>https://free.ai › tools</cite></div></div></div></a></div><h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=c32e45f891bd21bc42cfa1528488ff02c8900495b185eb018def9209d64341c1JmltdHM9MTc5NjYwMTYwMA&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=3fa119a5-0670-6dd0-3d8a-018d076a6c0a&amp;u=a1aHR0cHM6Ly9mcmVlLmFpL3Rvb2xzLw&amp;ntb=1" h="ID=SERP,5127.2">All Free <strong>AI Tools</strong></a></h2><div class="b_caption"><p class="b_lineclamp2" data-rslinkclamp-iid="">Browse all 482 free AI tools on Free.ai in 20 categories: chat, image and video generation, text to speech, transcription, writing, code …</p></div><div elementtiming=frp.MiddleOfPage aria-hidden="true" style="pointer-events:none;margin-top:-1px;height:1px;width:1px;font-size:1px;position:absolute;top:0;right:0;" tabindex="-1"> &nbsp; </div></li><li class="b_algo" data-id iid=SERP.5294><div class="b_tpcn"><a class="tilk" aria-label="builtin.com" RedirectUrl="" tabindex="-1" target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=0dc472bbe7fec6ccbb3dc627b70ec970ee9bc12be31e89b915146ab0b0e86a34JmltdHM9MTc5NjYwMTYwMA&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=3fa119a5-0670-6dd0-3d8a-018d076a6c0a&amp;u=a1aHR0cHM6Ly9idWlsdGluLmNvbS9hcnRpZmljaWFsLWludGVsbGlnZW5jZS9haS10b29scw&amp;ntb=1" h="ID=SERP,5145.1"><div class="tpic"><div class="wr_fav" data-priority="2"><div class="cico siteicon" style="width:32px;height:32px;"><div class="rms_iac" style="height:32px;line-height:32px;width:32px;" data-height="32" data-width="32" data-alt="Global web icon" data-class="rms_img" data-src="//th.bing.com/th/id/ODLS.A2450BEC-5595-40BA-9F13-D9EC6AB74B9F?w=32&amp;h=32&amp;qlt=91&amp;pcl=fffffa&amp;o=6&amp;pid=1.2"></div></div></div></div><div class="tptxt"><div class="tptt">builtin.com</div><div class="tpmeta"><div class="b_attribution" tabindex="-1"><cite>https://builtin.com › artificial-intelligence › ai-tools</cite></div></div></div></a></div><h2><a target="_blank" href="https://www.bing.com/ck/a?!&amp;&amp;p=0dc472bbe7fec6ccbb3dc627b70ec970ee9bc12be31e89b915146ab0b0e86a34JmltdHM9MTc5NjYwMTYwMA&amp;ptn=3&amp;ver=2&amp;hsh=4&amp;fclid=3fa119a5-0670-6dd0-3d8a-018d076a6c0a&amp;u=a1aHR0cHM6Ly9idWlsdGluLmNvbS9hcnRpZmljaWFsLWludGVsbGlnZW5jZS9haS10b29scw&amp;ntb=1" h="ID=SERP,5145.2">62 Best <strong>AI Tools</strong> to Know - Built In</a></h2><div class="b_caption"><p class="b_lineclamp2" data-rslinkclamp-iid=""><span class="news_dt">Nov 30, 2026</span>&nbsp;&#0183;&#32;Explore top AI tools for writing, coding, image generation, research and business automation, with features and …</p></div></li><li class="b_pag"><link rel="stylesheet" href="https://r.bing.com/rb/3B/cc,nc/bw9iz05i2wBmN1_HskSQxpNZDrg.css?bu=BI0CvAJvbw&or=w" type="text/css"/><nav role="navigation" aria-label="More results for ai tools"><h4 class="b_hide">Pagination</h4><ul class="sb_pagF"><li><a aria-label="Page 1"\n                                               class="sb_pagS sb_pagS_bp b_widePag sb_bp sb_pag_first">1</a></li></ol>'
+
+# SYNTHETIC fragments in Bing's browser-served markup for the two blocks
+# (li.b_rs related searches; the rqna accordion whose item headers carry
+# the questions). NOT captured from this fetcher — Bing does not serve
+# these blocks to it — they exist only to unit-test the positive
+# extraction path honestly.
+BING_RS_SYNTHETIC = """<ol id="b_results" class="sb_results"><li class="b_algo"><h2><a href="https://example.com/x">X</a></h2></li>
+<li class="b_rs"><h2 class="b_lh">Related searches</h2><ul class="b_vList">
+<li><a href="/search?q=ai+tools+for+business&amp;FORM=QSRE">ai tools for business</a></li>
+<li><a href="/search?q=best+ai+tools+2026&amp;FORM=QSRE">best ai tools 2026</a></li>
+<li><a href="/search?q=ai+tools&amp;FORM=QSRE">ai tools</a></li>
+<li><a href="/search?q=best+ai+tools+2026&amp;FORM=QSRE2">best ai tools 2026</a></li>
+</ul></li>
+<li class="b_algo"><h2><a href="https://example.org/y">Y</a></h2></li></ol>"""
+
+BING_PAA_SYNTHETIC = """<ol id="b_results" class="sb_results"><li class="b_algo"><h2><a href="https://example.com/x">X</a></h2></li>
+<li class="b_ans"><div class="rqna"><div class="acf-accordion">
+<div class="acf-accordion-item"><div class="acf-accordion-item__hdr">What are AI tools used for?</div></div>
+<div class="acf-accordion-item"><div class="acf-accordion-item__hdr">Are AI tools free to use?</div></div>
+<div class="acf-accordion-item"><div class="acf-accordion-item__hdr">Not a question header</div></div>
+</div></div></li></ol>"""
+
+DDG_RS_SYNTHETIC = """<div class="related-searches"><div class="related-searches__title">Related searches</div>
+<a class="related-searches__link" href="/html/?q=ai+tools+for+writing">ai tools for writing</a>
+<a class="related-searches__link" href="/html/?q=ai+tools+free">ai tools free</a></div>"""
+
+def _topictrend_metrics():
+    # The 13 month-starts the endpoint requests, ending on the 1st of the
+    # current month; the last item is the in-progress month with a small
+    # partial value that MUST be excluded from the series.
+    import datetime as _dt
+    today=_dt.date.today()
+    end_first=today.replace(day=1)
+    items=[]
+    y, m = end_first.year-1, end_first.month
+    for i in range(13):
+        items.append({"article":"Artificial_intelligence","timestamp":f"{y:04d}{m:02d}0100","views":(i+1)*100})
+        m+=1
+        if m>12: m=1; y+=1
+    return {"items":items}, today.strftime("%Y-%m")
+
+class _TopicTrendClient:
+    def __init__(self, metrics=None, match=True, fail=False):
+        self._metrics=metrics; self._match=match; self._fail=fail
+    async def get(self, url, **kw):
+        if self._fail: raise RuntimeError("upstream down")
+        if (kw.get("params") or {}).get("action")=="opensearch":
+            if self._match:
+                return _Resp(200, ["artificial intelligence", ["Artificial intelligence"], [], ["https://en.wikipedia.org/wiki/Artificial_intelligence"]])
+            return _Resp(200, ["zzzz", ["Banana bread"], [], ["https://en.wikipedia.org/wiki/Banana_bread"]])
+        if "wikimedia.org" in url:
+            return _Resp(200, self._metrics)
+        if "suggestqueries.google.com" in url:
+            q=(kw.get("params") or {}).get("q","")
+            if q=="artificial intelligence":
+                return _Resp(200, ["artificial intelligence", ["artificial intelligence", "artificial intelligence examples", "artificial intelligence course"]])
+            return _Resp(200, [q, [f"{q} ideas"]])
+        return _Resp(404, None)
+
+def test_v54_topictrend_match_and_monthly_shape():
+    metrics, cur = _topictrend_metrics()
+    out=asyncio.run(_m.fetch_topictrend(_TopicTrendClient(metrics=metrics), "artificial intelligence"))
+    assert out["available"] is True and out["title"]=="Artificial intelligence"
+    assert len(out["monthly"])==12, out["monthly"]
+    assert all(mm["month"]<cur for mm in out["monthly"]), "in-progress month leaked into the series"
+    assert out["monthly"][0]["views"]==100 and out["monthly"][-1]["views"]==1200
+    assert out["total_12mo"]==sum(mm["views"] for mm in out["monthly"])==7800
+    assert "not search volume" in out["label"]
+
+def test_v54_topictrend_no_match_failsoft():
+    metrics, _cur = _topictrend_metrics()
+    out=asyncio.run(_m.fetch_topictrend(_TopicTrendClient(metrics=metrics, match=False), "quantum computing tools"))
+    assert out["available"] is False and out["title"] is None and out["monthly"]==[] and out["total_12mo"]==0
+    assert isinstance(out["related_searches"], list)  # related still returned
+
+def test_v54_topictrend_upstream_failure_failsoft():
+    out=asyncio.run(_m.fetch_topictrend(_TopicTrendClient(fail=True), "artificial intelligence"))
+    assert out["available"] is False and out["monthly"]==[] and out["related_searches"]==[]
+
+def test_v54_topic_related_dedupe_and_excludes_topic():
+    metrics, _cur = _topictrend_metrics()
+    rel=asyncio.run(_m.fetch_topic_related(_TopicTrendClient(metrics=metrics), "artificial intelligence"))
+    assert "artificial intelligence" not in [r.lower() for r in rel]
+    assert "artificial intelligence examples" in rel and "artificial intelligence course" in rel
+    assert len(rel)==len({r.lower() for r in rel}) and len(rel)<=10
+
+def test_v54_topictrend_endpoint(monkeypatch):
+    async def fake_tt(client, topic):
+        return {"topic":topic,"available":True,"title":"AI","article_url":"https://en.wikipedia.org/wiki/AI",
+                "total_12mo":5,"monthly":[{"month":"2026-11","views":5}],"related_searches":["ai examples"],
+                "label":_m.WIKIVIEWS_LABEL}
+    monkeypatch.setattr(_m, "fetch_topictrend", fake_tt)
+    _m._topictrend_cache.clear()
+    r=client.post("/api/topictrend", json={"topic":"artificial intelligence"})
+    assert r.status_code==200 and r.json()["available"] is True and r.json()["related_searches"]==["ai examples"]
+    assert client.post("/api/topictrend", json={"topic":"  "}).status_code in (400,422)
+    assert client.post("/api/topictrend", json={"topic":"a"*101}).status_code in (400,422)
+    _m._topictrend_cache.clear()
+
+def test_v54_serp_extras_real_capture_has_none():
+    # The page Bing genuinely served this fetcher: results parse, extras empty.
+    results, _count = _m.parse_bing_serp(BING_SERP_CAPTURED)
+    assert len(results)>=2
+    related, paa = _m.parse_bing_extras(BING_SERP_CAPTURED, "ai tools")
+    assert related==[] and paa==[]
+
+def test_v54_serp_extras_synthetic_blocks():
+    related, paa = _m.parse_bing_extras(BING_RS_SYNTHETIC, "ai tools")
+    assert related==["ai tools for business", "best ai tools 2026"], related  # topic itself + dupe removed
+    assert paa==[]
+    related2, paa2 = _m.parse_bing_extras(BING_PAA_SYNTHETIC, "ai tools")
+    assert paa2==["What are AI tools used for?", "Are AI tools free to use?"], paa2  # non-questions dropped
+    assert related2==[]
+    drel, dpaa = _m.parse_ddg_extras(DDG_RS_SYNTHETIC, "ai tools")
+    assert drel==["ai tools for writing", "ai tools free"] and dpaa==[]
+    assert _m.parse_ddg_extras("<html><body>challenge</body></html>", "ai tools")==([], [])
+
+def test_v54_serp_endpoint_fields(monkeypatch):
+    async def fake_serp(client, kw):
+        return {"keyword":kw,"available":True,"engine":"bing","results":[],"result_count":None,
+                "big_domain_count":0,"title_match_count":0,"serp_difficulty":None,
+                "related_searches":[],"people_also_ask":[],"note":"x"}
+    monkeypatch.setattr(_m, "fetch_serp", fake_serp)
+    _m._serp_cache.clear()
+    r=client.post("/api/serp", json={"keyword":"ai tools"})
+    assert r.status_code==200 and r.json()["related_searches"]==[] and r.json()["people_also_ask"]==[]
+    _m._serp_cache.clear()

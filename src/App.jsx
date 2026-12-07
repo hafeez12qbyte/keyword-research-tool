@@ -20,6 +20,33 @@ function Sparkline({ values }) {
   )
 }
 
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+function monthLabel(ym) {
+  const [y, m] = String(ym || '').split('-')
+  const name = MONTH_NAMES[Number(m) - 1]
+  return name ? `${name} ${y}` : ym
+}
+
+function WikiBars({ monthly }) {
+  if (!monthly || monthly.length === 0) return null
+  const max = Math.max(...monthly.map(m => m.views), 1)
+  return (
+    <>
+      <div className="wikiBars" role="img" aria-label="Monthly Wikipedia article views, last 12 complete months">
+        {monthly.map(m => (
+          <div key={m.month} className="wikiBarCol" title={`${monthLabel(m.month)}: ${m.views.toLocaleString()} views`}>
+            <div className="wikiBar" style={{ height: `${Math.max(4, Math.round((m.views / max) * 100))}%` }} />
+            <span className="wikiBarMonth">{MONTH_NAMES[Number(m.month.slice(5)) - 1] || ''}</span>
+          </div>
+        ))}
+      </div>
+      <ul className="wikiMonthList">
+        {monthly.map(m => <li key={m.month}>{monthLabel(m.month)} · <strong>{m.views.toLocaleString()}</strong></li>)}
+      </ul>
+    </>
+  )
+}
+
 function relTime(iso) {
   if (!iso) return ''
   const then = Date.parse(iso)
@@ -119,6 +146,9 @@ export default function App() {
   const [newsTopic, setNewsTopic] = useState('')
   const [newsData, setNewsData] = useState(null)
   const [newsLoading, setNewsLoading] = useState(false)
+  // v5.4 state — topic trend: Wikipedia demand trend + related searches
+  const [topicTrend, setTopicTrend] = useState(null)
+  const [topicTrendLoading, setTopicTrendLoading] = useState(false)
   // phone drawer sidebar (<=920px): always starts closed, never persisted
   const [navOpen, setNavOpen] = useState(false)
   const [isPhone, setIsPhone] = useState(() => typeof window !== 'undefined' && window.matchMedia('(max-width: 920px)').matches)
@@ -183,6 +213,10 @@ export default function App() {
 
   function research(e) { e.preventDefault(); doResearch(seed.trim(), country) }
   function trendClick(t) { setMode('research'); setSeed(t.title); doResearch(t.title, country) }
+  // Plain-text research trigger (related-search chips, SERP extras):
+  // same behaviour as a daily-trend chip click — doResearch also clears
+  // the open drawers, so a SERP extra click closes the SERP sheet.
+  function researchQuery(q) { setMode('research'); setSeed(q); doResearch(q, country) }
 
   const rows = useMemo(() => {
     if (!data) return []
@@ -296,11 +330,22 @@ export default function App() {
     setGapLoading(false)
   }
 
+  async function loadTopicTrend(t) {
+    setTopicTrendLoading(true); setTopicTrend(null)
+    try {
+      const r = await fetch(`${API}/topictrend`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: t }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Topic trend failed')
+      setTopicTrend(d)
+    } catch { setTopicTrend(null) }
+    setTopicTrendLoading(false)
+  }
+
   async function doNews(e) {
     e.preventDefault(); setError('')
     const t = newsTopic.trim()
     if (!t) { setError('Enter a topic to get its latest news.'); return }
     setNewsLoading(true); setNewsData(null)
+    loadTopicTrend(t)
     try {
       const r = await fetch(`${API}/topicnews`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: t, country }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'News lookup failed')
@@ -517,6 +562,19 @@ export default function App() {
           </ul> : <p className="emptyNote">No news found for this topic.</p>}
           <p className="quietNote">{newsData.note}</p>
         </>}
+        {topicTrendLoading && <p className="loading">Checking the topic trend…</p>}
+        {topicTrend && topicTrend.available && <div className="topicTrend">
+          <h3>Wikipedia demand — last 12 months</h3>
+          <p className="quietNote">Article: <a href={topicTrend.article_url} target="_blank" rel="noreferrer">{topicTrend.title}</a> · <strong>{topicTrend.total_12mo.toLocaleString()}</strong> views over the last 12 complete months · {topicTrend.label}.</p>
+          <WikiBars monthly={topicTrend.monthly} />
+        </div>}
+        {topicTrend && topicTrend.related_searches && topicTrend.related_searches.length > 0 && <div className="topicRelated">
+          <h3>Related searches</h3>
+          <div className="trendList">{topicTrend.related_searches.map(q => (
+            <button key={q} type="button" className="trend" onClick={() => researchQuery(q)}>{q}</button>
+          ))}</div>
+          <p className="quietNote">Related searches for this topic, from free autocomplete signals (Google Suggest).</p>
+        </div>}
       </section>}
 
       {(mode === 'research' || mode === 'trending') && (trends.length > 0 || mode === 'trending') && <section className="trends">
@@ -617,6 +675,18 @@ export default function App() {
             </li>))}
           </ol>
           <p className="quietNote">{serp.data.note}</p>
+          {serp.data.people_also_ask && serp.data.people_also_ask.length > 0 && <>
+            <h3 className="subHead">People also ask</h3>
+            <ul className="paaList">{serp.data.people_also_ask.map(q => (
+              <li key={q}><button type="button" className="paaBtn" onClick={() => researchQuery(q)}>{q}</button></li>
+            ))}</ul>
+          </>}
+          {serp.data.related_searches && serp.data.related_searches.length > 0 && <>
+            <h3 className="subHead">Related searches</h3>
+            <div className="trendList">{serp.data.related_searches.map(q => (
+              <button key={q} type="button" className="trend" onClick={() => researchQuery(q)}>{q}</button>
+            ))}</div>
+          </>}
           <div className="wikiBox">
             <button className="miniBtn" onClick={() => loadWiki(serp.keyword)} disabled={wikiLoading}>
               {wikiLoading ? 'Loading Wikipedia views…' : 'Wiki views — real demand signal'}
@@ -769,7 +839,7 @@ export default function App() {
 
       {briefLoading && <p className="loading">Building brief…</p>}
       {brief && <section className="brief">
-        <div className="drawerHead"><h2>Blog Brief: {brief.keyword}</h2><button className="miniBtn sheetClose" onClick={() => setBrief(null)}>Close ✕</button></div>
+        <div className="drawerHead"><h2>Blog Brief: {brief.keyword}</h2><button className="miniBtn briefClose" onClick={() => setBrief(null)}>Close ✕</button></div>
         <h3>Title options</h3><ul>{brief.titles.map(t => <li key={t}>{t}</li>)}</ul>
         <h3>Meta description ({brief.meta_description.length} chars)</h3><p>{brief.meta_description}</p>
         <h3>H1</h3><p>{brief.h1}</p>
@@ -782,7 +852,7 @@ export default function App() {
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
       <footer>
-        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · daily trends by country via Google Trends RSS · topic news via Google News RSS (Bing News fallback) · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
+        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · daily trends by country via Google Trends RSS · topic news via Google News RSS (Bing News fallback) · topic trend (Wikipedia monthly views + Google Suggest related searches) · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
         <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
         <p className="disclaimer">Rank positions, content gaps and Wikipedia views are live public signals at check time — still not measured search volume/CPC.</p>
       </footer>

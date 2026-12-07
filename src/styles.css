@@ -88,6 +88,23 @@ td.num,th.num,.metricCard strong,.serpStats strong,.rankBig,.barVal,.sideFootCou
 .newsList a{color:#e9e6ff;font-weight:600;text-decoration:none;line-height:1.4}
 .newsList a:hover{color:var(--amber);text-decoration:underline}
 .newsMeta{display:block;color:var(--muted);font-size:.82rem;margin-top:2px}
+/* --- v5.4: topic trend (Wikipedia demand bars + related searches) --- */
+.topicNews h3{color:var(--text);font-size:.98rem;margin:0 0 6px;font-family:var(--font-display);font-weight:700}
+.topicTrend{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
+.topicTrend .quietNote strong{color:var(--text)}
+.topicRelated{margin-top:14px;border-top:1px solid var(--border);padding-top:12px}
+.wikiBars{display:flex;align-items:flex-end;gap:4px;height:88px;margin:10px 0 2px}
+.wikiBarCol{flex:1;min-width:0;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:4px}
+.wikiBar{width:100%;max-width:36px;border-radius:4px 4px 0 0;background:linear-gradient(180deg,var(--violet),var(--electric))}
+.wikiBarMonth{font-size:.62rem;color:var(--muted);line-height:1}
+.wikiMonthList{display:flex;flex-wrap:wrap;gap:3px 14px;list-style:none;margin:6px 0 0;padding:0;font-size:.78rem;color:var(--muted);font-feature-settings:'tnum'}
+.wikiMonthList strong{color:var(--text);font-weight:600}
+/* --- v5.4: SERP people-also-ask list --- */
+.paaList{list-style:none;margin:6px 0 4px;padding:0}
+.paaList li{border-bottom:1px solid var(--border)}
+.paaList li:last-child{border-bottom:none}
+.paaBtn{display:flex;align-items:center;width:100%;background:none;border:none;color:#e9e6ff;font:inherit;font-weight:600;text-align:left;padding:8px 0;cursor:pointer;overflow-wrap:anywhere}
+.paaBtn:hover{color:var(--amber);opacity:1}
 .coveredLink{display:inline-flex;align-items:center;min-width:0;max-width:100%;margin-left:8px;text-decoration:none;vertical-align:middle}
 .covered{display:inline-block;background:linear-gradient(90deg,var(--electric),var(--violet));color:#fff;font-size:.72rem;font-weight:700;border-radius:999px;padding:2px 8px;flex:none}
 .coveredTitle{color:var(--muted);font-size:12px;margin-left:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:260px;min-width:0}
@@ -277,7 +294,8 @@ footer .disclaimer{font-weight:600;color:var(--text)}
   .drawer,.brief{position:fixed;inset:0;z-index:80;overflow-y:auto;overscroll-behavior:contain;border-radius:0;box-shadow:none;margin:0;padding:0 16px calc(24px + env(safe-area-inset-bottom))}
   .drawerHead{position:sticky;top:0;background:var(--card);padding:14px 0 10px;z-index:2}
   .drawerHead .miniBtn{min-height:44px;padding:10px 16px;display:inline-flex;align-items:center}
-  .sheetClose{display:inline-flex;align-items:center;min-height:44px;padding:10px 16px}
+  .sheetClose,.briefClose{display:inline-flex;align-items:center;min-height:44px;padding:10px 16px}
+  .paaBtn{min-height:44px}
   .serpList li{padding:12px 0}
   .serpMain a{line-height:1.45}
   .serpDomain{overflow-wrap:anywhere}

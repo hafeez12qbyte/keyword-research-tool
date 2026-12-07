@@ -28,6 +28,9 @@ v5.1 addition (2026-12-07):
  - POST /api/topicnews: latest headlines for an ARBITRARY topic (the news half of the Topic Trends idea; the Wikipedia-trend and related-searches halves were explicitly left out), shown at the top of the Trending view. Primary source Google News RSS search, fallback Bing News RSS (whose item links are http://www.bing.com/news/apiclick.aspx redirectors — the real publisher URL is unwrapped from the url= parameter before validation, the same treatment as _bing_real_url for SERP redirectors). The topic is ONLY ever a query parameter sent to these two fixed hosts — no user-supplied URL is fetched, so no SSRF guard stack is needed here (that remains unique to /api/gap). Links are validated before anything is returned: Google items must be https on news.google.com exactly; Bing items must be https after unwrapping. Parsed with the same defensive _parse_xml (size cap + DOCTYPE/ENTITY rejection). 20/min rate limit, 15-min cache of successful results, fail soft: both engines failing yields HTTP 200 {"available": false, "engine": null}. Headlines are a freshness signal for the topic — not search volume, not a ranking.
 v5.3 addition (2026-12-07):
  - GET /api/trends takes an optional ?geo= in the SAME country set as research (US GB PK IN AE CA AU; default US; unknown -> 400). The 30-min trends cache is now PER GEO. Response keeps {"trends": [...]} and adds "geo" + "available" (the fail-soft style of the other endpoints): upstream failure or an empty feed yields 200 {"trends": [], "available": false} — never a 500. No rate-limit change (the route had none).
+v5.4 additions (2026-12-07):
+ - POST /api/topictrend: completes the Topic Trends idea whose news half shipped in v5.1. For the SAME topic as Topic News: (a) the Wikipedia demand trend — monthly views of the strongly-matching article (SAME wiki_title_matches rule as /api/wikiviews) over the last 12 COMPLETE months. The Wikimedia window necessarily includes the in-progress month as a partial item (verified live: 2026-12 showed ~30k views on Dec 7), so it is filtered OUT of the series here — unlike /api/wikiviews, which keeps it as its labelled latest month. (b) related_searches: top ~10 ideas from the existing Google Suggest expansion of the topic (bare topic + how/what/best/why prefixes + guide/tips/examples/tutorial suffixes via fetch_google; deduped, topic itself excluded). 20/min rate limit, 1h cache, fail soft: no strong article match -> available:false with the related list still returned.
+ - POST /api/serp gains "related_searches" + "people_also_ask", extracted ONLY from blocks the fetched engine page actually rendered (Bing li.b_rs / rqna-b_paa containers; DuckDuckGo .related-searches). LIVE EVIDENCE (2026-12-07, this fetcher): the HTML Bing serves the app contains NEITHER block — across 'ai tools', 'best laptops' and the question query 'how to make coffee' the only <li> classes are b_algo/b_msg/b_pag, #b_context and the Explore-More rail arrive EMPTY, and the "Related searches"/"People also ask" strings exist only in the search box's JS localisation config; html.duckduckgo.com answers 202 with a challenge page (no results at all). So both fields are normally [] from this client and the UI hides empty sections — the extractors exist so genuinely-rendered blocks (other egress regions) are used, and NOTHING is ever synthesised or passed off as PAA that the page did not contain.
 """
 import asyncio, base64, datetime, html as html_lib, ipaddress, json, os, re, socket, ssl, time
 import xml.etree.ElementTree as ET
@@ -49,7 +52,7 @@ app = FastAPI(title="Keyword Research API", version="5.1.0")
 # Serverless caveat: on Vercel each function instance keeps its own counters, so
 # this is best-effort throttling per instance, not a global quota (see README).
 RL_WINDOW=60.0
-RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20,"/api/topicnews":20}  # requests per window per IP
+RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20,"/api/topicnews":20,"/api/topictrend":20}  # requests per window per IP
 MAX_BODY_BYTES=16384
 _rl_hits={}
 def _client_ip(request):
@@ -821,6 +824,72 @@ def parse_ddg_serp(html_text):
         if len(results)>=10: break
     return results, None
 
+def _serp_extra_clean(items, keyword, cap=8):
+    # Shared tidy-up for the SERP extras: plain text only, deduped
+    # (case-insensitive), the keyword itself excluded, capped.
+    out=[]; seen=set()
+    kw=" ".join(str(keyword or "").lower().split())
+    if kw: seen.add(kw)
+    for s in items:
+        if not isinstance(s,str): continue
+        s=" ".join(s.split())
+        if len(s)<3 or len(s)>160: continue
+        k=s.lower()
+        if k in seen: continue
+        seen.add(k); out.append(s)
+        if len(out)>=cap: break
+    return out
+
+def _serp_block(html_text, marker_re, size):
+    # Slice a bounded window starting at a rendered container marker, cut
+    # where the next organic result block begins so neighbouring sections
+    # cannot leak in. The search starts at the results list — the <head>
+    # and script config (which merely NAMES these sections) are skipped.
+    base=html_text.find('id="b_results"')
+    m=re.search(marker_re, html_text[base if base>=0 else 0:])
+    if not m: return ""
+    start=(base if base>=0 else 0)+m.start()
+    seg=html_text[start:start+size]
+    nxt=seg.find('<li class="b_algo"', 60)
+    if nxt>0: seg=seg[:nxt]
+    return seg
+
+def parse_bing_extras(html_text, keyword=""):
+    # Related searches + People Also Ask from the blocks Bing RENDERED into
+    # the page (li.b_rs; the rqna / b_paa accordion). Live evidence
+    # (2026-12-07, see module docstring): the HTML served to this fetcher
+    # contains neither block, so both lists normally come back [] — the
+    # extractors only ever return text the page genuinely contained.
+    related=[]; paa=[]
+    if not html_text or len(html_text)>SERP_MAX_BYTES: return related, paa
+    seg=_serp_block(html_text, r'class="[^"]*\bb_rs\b', 15000)
+    if seg:
+        texts=[_strip_tags(a) for a in re.findall(r'<a[^>]+href="/search\?[^"]*"[^>]*>(.*?)</a>', seg, re.S)]
+        related=_serp_extra_clean(texts, keyword)
+    seg=_serp_block(html_text, r'class="[^"]*(\brqna\b|\bb_paa\b)', 25000)
+    if seg:
+        cands=[_strip_tags(x) for x in re.findall(r'class="[^"]*(?:acf-accordion-item__hdr|b_paaq)[^"]*"[^>]*>(.*?)</[a-z]+>', seg, re.S)]
+        if not cands:
+            cands=[_strip_tags(a) for a in re.findall(r'<a[^>]+href="/search\?[^"]*"[^>]*>(.*?)</a>', seg, re.S)]
+        paa=_serp_extra_clean([c for c in cands if c.endswith("?")], keyword)
+    return related, paa
+
+def parse_ddg_extras(html_text, keyword=""):
+    # DuckDuckGo's html endpoint renders a .related-searches block when it
+    # serves a real results page; it has no People-Also-Ask equivalent
+    # there, so paa is always []. (From this fetcher DDG currently answers
+    # 202 with a challenge page — no results, no extras.)
+    related=[]
+    if not html_text or len(html_text)>SERP_MAX_BYTES: return related, []
+    m=re.search(r'class="[^"]*related-searches', html_text)
+    if m:
+        seg=html_text[m.start():m.start()+12000]
+        texts=[_strip_tags(a) for a in re.findall(r'<a[^>]+class="[^"]*related-searches__link[^"]*"[^>]*>(.*?)</a>', seg, re.S)]
+        if not texts:
+            texts=[_strip_tags(a) for a in re.findall(r'<a[^>]+href="[^"]*"[^>]*>(.*?)</a>', seg, re.S)]
+        related=_serp_extra_clean(texts, keyword)
+    return related, []
+
 def serp_signals(results, keyword):
     kw_tokens=[w for w in _tokens(keyword) if len(w)>=2]
     def _is_big(d):
@@ -843,12 +912,14 @@ def serp_difficulty(results, keyword):
     return max(5, min(95, round(score)))
 
 async def fetch_serp(client, kw):
-    results=[]; count=None; engine=None
+    results=[]; count=None; engine=None; related=[]; paa=[]
     try:
         r=await client.get("https://www.bing.com/search", params={"q":kw,"count":"10"}, headers=BROWSER_UA, timeout=SERP_TIMEOUT)
         if r.status_code==200 and len(r.content)<=SERP_MAX_BYTES:
             results,count=parse_bing_serp(r.text)
-            if results: engine="bing"
+            if results:
+                engine="bing"
+                related,paa=parse_bing_extras(r.text, kw)
     except Exception:
         results=[]
     if not results:
@@ -856,15 +927,19 @@ async def fetch_serp(client, kw):
             r=await client.get("https://html.duckduckgo.com/html/", params={"q":kw}, headers=BROWSER_UA, timeout=SERP_TIMEOUT)
             if r.status_code==200 and len(r.content)<=SERP_MAX_BYTES:
                 results,count=parse_ddg_serp(r.text)
-                if results: engine="duckduckgo"
+                if results:
+                    engine="duckduckgo"
+                    related,paa=parse_ddg_extras(r.text, kw)
         except Exception:
             results=[]
     if not results:
-        return {"keyword":kw,"available":False,"reason":"Live search results could not be fetched right now — try again shortly."}
+        return {"keyword":kw,"available":False,"reason":"Live search results could not be fetched right now — try again shortly.",
+                "related_searches":[],"people_also_ask":[]}
     big,title_matches,_distinct=serp_signals(results,kw)
     return {"keyword":kw,"available":True,"engine":engine,"results":results,"result_count":count,
             "big_domain_count":big,"title_match_count":title_matches,
             "serp_difficulty":serp_difficulty(results,kw),
+            "related_searches":related,"people_also_ask":paa,
             "note":"SERP difficulty is computed from the live top-10 results above (big-authority domains, exact title matches, domain diversity) — it is not a measured ranking score and there is no volume data behind it."}
 
 class SerpIn(BaseModel):
@@ -1584,4 +1659,95 @@ async def topicnews(body: TopicNewsIn):
     async with _new_client() as client:
         data=await fetch_topic_news(client, topic, code)
     if data.get("available"): _topicnews_cache[key]={"at":now,"data":data}
+    return data
+
+# ================= v5.4: topic trend (Trending view, completes Topic Trends) =================
+# The two halves of the Topic Trends idea that v5.1 deferred, for the SAME
+# topic the user typed into Topic News: (a) the Wikipedia demand trend and
+# (b) related searches from the existing Google Suggest expansion. Like
+# topic news, the topic is only ever a query parameter sent to fixed hosts.
+TOPICTREND_CACHE_TTL=3600.0
+_topictrend_cache={}
+
+async def fetch_topic_related(client, topic):
+    # Related searches = the topic's own Google Suggest expansion: the bare
+    # topic plus question prefixes and guide-style suffixes, merged in
+    # order, deduped, the topic itself excluded, capped at 10.
+    queries=[topic]+[f"{p} {topic}" for p in ("how","what","best","why")]+[f"{topic} {m}" for m in ("guide","tips","examples","tutorial")]
+    try:
+        gathered=await asyncio.gather(*[fetch_google(client,q) for q in queries], return_exceptions=True)
+    except Exception:
+        return []
+    out=[]; seen={" ".join(topic.lower().split())}
+    for res in gathered:
+        if not isinstance(res,list): continue
+        for s in res:
+            if not isinstance(s,str): continue
+            s=" ".join(s.split())
+            if len(s)<3 or len(s)>120: continue
+            k=s.lower()
+            if k in seen: continue
+            seen.add(k); out.append(s)
+            if len(out)>=10: return out
+    return out
+
+async def fetch_topic_wiki(client, topic):
+    # The strongly-matching article's monthly views for the last 12
+    # COMPLETE months. Same strong-match rule as /api/wikiviews
+    # (wiki_title_matches) — a weak match returns None, never another
+    # article's numbers. The Wikimedia window (13 month-starts ending on
+    # the 1st of the current month) includes the in-progress month as a
+    # partial item, so it is filtered out before the trailing 12 are kept:
+    # a partial month must not pose as a full month in the series.
+    candidates=await fetch_wikipedia_candidates(client, topic)
+    match=None
+    for title,url in candidates:
+        if wiki_title_matches(topic, title): match=(title,url); break
+    if not match: return None
+    title,article_url=match
+    today=datetime.date.today()
+    current_month=today.strftime("%Y-%m")
+    end_first=today.replace(day=1)
+    start_first=datetime.date(end_first.year-1, end_first.month, 1)
+    article_path=quote(title.replace(" ","_"), safe="")
+    api_url=(f"https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/"
+             f"all-access/all-agents/{article_path}/monthly/{start_first.strftime('%Y%m%d')}00/{end_first.strftime('%Y%m%d')}00")
+    try:
+        r=await client.get(api_url,headers=UA,timeout=10.0)
+        if r.status_code!=200: return None
+        months=[m for m in parse_pageviews(r.json()) if m["month"]<current_month][-12:]
+    except Exception:
+        return None
+    if not months: return None
+    return {"title":title,"article_url":article_url,"monthly":months,
+            "total_12mo":sum(m["views"] for m in months)}
+
+async def fetch_topictrend(client, topic):
+    wiki,related=await asyncio.gather(fetch_topic_wiki(client,topic), fetch_topic_related(client,topic),
+                                      return_exceptions=True)
+    if not isinstance(wiki,dict): wiki=None
+    if not isinstance(related,list): related=[]
+    return {"topic":topic,
+            "available": wiki is not None,
+            "title": wiki["title"] if wiki else None,
+            "article_url": wiki["article_url"] if wiki else None,
+            "total_12mo": wiki["total_12mo"] if wiki else 0,
+            "monthly": wiki["monthly"] if wiki else [],
+            "related_searches": related,
+            "label": WIKIVIEWS_LABEL}
+
+class TopicTrendIn(BaseModel):
+    topic: str
+
+@app.post("/api/topictrend")
+async def topictrend(body: TopicTrendIn):
+    topic=" ".join(body.topic.strip().split())
+    if not topic: raise HTTPException(status_code=400, detail="Enter a topic to see its trend.")
+    if len(topic)>100: raise HTTPException(status_code=400, detail="Topic is too long (max 100 characters).")
+    key=topic.lower(); now=time.time()
+    cached=_topictrend_cache.get(key)
+    if cached and now-cached["at"]<TOPICTREND_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        data=await fetch_topictrend(client, topic)
+    _topictrend_cache[key]={"at":now,"data":data}
     return data
