@@ -35,6 +35,10 @@ td.num,th.num,.metricCard strong,.serpStats strong,.rankBig,.barVal,.sideFootCou
 .navItem{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;background:transparent;color:#d8d5f7;padding:9px 12px;font-size:.92rem;border-radius:8px;box-shadow:inset 3px 0 0 transparent}
 .navItem:hover{background:rgba(255,255,255,.08);opacity:1}
 .navItem.active{background:rgba(251,191,36,.16);color:var(--amber);font-weight:700;box-shadow:inset 3px 0 0 var(--amber)}
+.navItemMain{display:inline-flex;align-items:center;gap:10px;min-width:0}
+.navIcon{flex:none;color:#9d99cf}
+.navItem:hover .navIcon{color:#e3e0ff}
+.navItem.active .navIcon{color:var(--amber)}
 .navCount{background:var(--amber);color:var(--indigo);border-radius:999px;font-size:.72rem;font-weight:700;padding:1px 8px}
 .sideFoot{margin-top:auto;border-top:1px solid rgba(255,255,255,.16);padding-top:12px}
 .sideFootCount{display:flex;align-items:baseline;gap:8px;margin:0}
@@ -173,10 +177,16 @@ footer .disclaimer{font-weight:600;color:var(--text)}
 @media (max-width:920px){
   .shell{display:flex;flex-direction:column}
   .sidenav{position:sticky;top:0;z-index:50;height:auto;padding:12px;gap:8px}
-  .sideNav{flex-direction:row;overflow-x:auto;gap:6px;padding-bottom:4px;scrollbar-width:none}
+  .sideNav{flex-direction:row;overflow-x:auto;gap:8px;padding:6px 2px;scrollbar-width:none;-webkit-mask-image:linear-gradient(90deg,#000 93%,transparent 100%);mask-image:linear-gradient(90deg,#000 93%,transparent 100%)}
   .sideNav::-webkit-scrollbar{display:none}
-  .navItem{width:auto;white-space:nowrap;min-height:44px;box-shadow:none;border:1px solid rgba(255,255,255,.18)}
-  .navItem.active{box-shadow:none;border-color:var(--amber)}
+  .navItem{width:auto;white-space:nowrap;min-height:44px;box-shadow:none;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.14);border-radius:999px;padding:10px 16px;color:#d8d5f7}
+  .navItemMain{gap:8px}
+  .navItem.active{background:var(--amber);color:var(--indigo);border-color:var(--amber);box-shadow:none}
+  .navItem.active .navIcon{color:var(--indigo)}
+  .navItem.active .navCount{background:var(--indigo);color:var(--amber)}
+  .sideFootCount{align-items:center}
+  .sideFootCount::before{content:'';width:8px;height:8px;border-radius:50%;background:#4ade80;box-shadow:0 0 8px rgba(74,222,128,.75);flex:none}
+  .sideFootCount strong{font-size:1.05rem}
   .navLabel{display:none}
   .brandTag{display:none}
   .sideFoot{display:flex;align-items:center;gap:10px;margin-top:2px;border-top:none;padding-top:4px}

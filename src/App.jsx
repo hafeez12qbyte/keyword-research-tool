@@ -32,6 +32,23 @@ function relTime(iso) {
   return new Date(then).toLocaleDateString()
 }
 
+// Sidebar nav icons: tiny inline SVGs, one consistent stroke style, currentColor
+// so each icon tints with its nav item's state (muted / hover / amber active).
+const NAV_ICONS = {
+  research: (<><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></>),
+  bulk: (<><polygon points="12 2 2 7 12 12 22 7" /><polyline points="2 17 12 22 22 17" /><polyline points="2 12 12 17 22 12" /></>),
+  rank: (<><line x1="18" y1="20" x2="18" y2="10" /><line x1="12" y1="20" x2="12" y2="4" /><line x1="6" y1="20" x2="6" y2="14" /></>),
+  gap: (<><rect x="3" y="4" width="6" height="16" rx="1" /><rect x="15" y="4" width="6" height="16" rx="1" /></>),
+  saved: (<><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" /></>),
+  trending: (<><polyline points="23 6 13.5 15.5 8.5 10.5 1 18" /><polyline points="17 6 23 6 23 12" /></>),
+}
+
+function NavGlyph({ name }) {
+  return (
+    <svg className="navIcon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">{NAV_ICONS[name]}</svg>
+  )
+}
+
 function Bar({ value, tone }) {
   return (
     <span className="barWrap">
@@ -348,13 +365,13 @@ export default function App() {
         <p className="brandNote">No fake volume — scores are estimates from free signals.</p>
         <nav className="sideNav" aria-label="Primary">
           <p className="navLabel">Tools</p>
-          <button type="button" className={mode === 'research' && !showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && !showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(false) }}>Research</button>
-          <button type="button" className={mode === 'bulk' ? 'navItem active' : 'navItem'} aria-current={mode === 'bulk' ? 'page' : undefined} onClick={() => setMode('bulk')}>Bulk Analysis</button>
-          <button type="button" className={mode === 'rank' ? 'navItem active' : 'navItem'} aria-current={mode === 'rank' ? 'page' : undefined} onClick={() => setMode('rank')}>Rank Checker</button>
-          <button type="button" className={mode === 'gap' ? 'navItem active' : 'navItem'} aria-current={mode === 'gap' ? 'page' : undefined} onClick={() => setMode('gap')}>Content Gap</button>
-          <button type="button" className={mode === 'research' && showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(true) }}>Saved Keywords <span className="navCount">{saved.length}</span></button>
+          <button type="button" className={mode === 'research' && !showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && !showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(false) }}><span className="navItemMain"><NavGlyph name="research" />Research</span></button>
+          <button type="button" className={mode === 'bulk' ? 'navItem active' : 'navItem'} aria-current={mode === 'bulk' ? 'page' : undefined} onClick={() => setMode('bulk')}><span className="navItemMain"><NavGlyph name="bulk" />Bulk Analysis</span></button>
+          <button type="button" className={mode === 'rank' ? 'navItem active' : 'navItem'} aria-current={mode === 'rank' ? 'page' : undefined} onClick={() => setMode('rank')}><span className="navItemMain"><NavGlyph name="rank" />Rank Checker</span></button>
+          <button type="button" className={mode === 'gap' ? 'navItem active' : 'navItem'} aria-current={mode === 'gap' ? 'page' : undefined} onClick={() => setMode('gap')}><span className="navItemMain"><NavGlyph name="gap" />Content Gap</span></button>
+          <button type="button" className={mode === 'research' && showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(true) }}><span className="navItemMain"><NavGlyph name="saved" />Saved Keywords</span> <span className="navCount">{saved.length}</span></button>
           <p className="navLabel">Discover</p>
-          <button type="button" className={mode === 'trending' ? 'navItem active' : 'navItem'} aria-current={mode === 'trending' ? 'page' : undefined} onClick={() => setMode('trending')}>Trending Now</button>
+          <button type="button" className={mode === 'trending' ? 'navItem active' : 'navItem'} aria-current={mode === 'trending' ? 'page' : undefined} onClick={() => setMode('trending')}><span className="navItemMain"><NavGlyph name="trending" />Trending Now</span></button>
         </nav>
         <div className="sideFoot">
           <p className="sideFootCount"><strong>{sources.length ? `${liveCount}/${sources.length}` : '…'}</strong><span>Sources live</span></p>
