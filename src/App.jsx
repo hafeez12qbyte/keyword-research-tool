@@ -672,11 +672,11 @@ export default function App() {
             <th>Type</th><th>Intent</th>
             <th className="num" onClick={() => toggleBulkSort('difficulty')}>Difficulty (est.) ↕</th>
             <th className="num" onClick={() => toggleBulkSort('opportunity_score')}>Opportunity ↕</th>
-            <th className="num" onClick={() => toggleBulkSort('relevance_score')}>Relevance ↕</th><th>Cluster</th>
+            <th className="num" onClick={() => toggleBulkSort('relevance_score')}>Relevance ↕</th><th>Cluster</th><th>Actions</th>
           </tr></thead>
           <tbody>{bulkRows.map(r => (
             <tr key={r.keyword}>
-              <td><span className="kwText">{r.keyword}</span>
+              <td><button className="kw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
                 {r.covered_by && <a className="coveredLink" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}><span className="covered">Covered</span><span className="coveredTitle">{r.covered_by.title}</span></a>}</td>
               <td className="num">{r.variant_count}</td><td className="num">{r.question_count}</td>
               <td><span className="pill pillType">{r.type}</span></td>
@@ -684,6 +684,7 @@ export default function App() {
               <td className="num"><Bar value={r.difficulty} tone="barDiff" /></td>
               <td className="num"><Bar value={r.opportunity_score} tone="barOpp" /></td>
               <td className="num">{r.relevance_score}</td><td>{r.cluster}</td>
+              <td className="actions"><button className="miniBtn" onClick={() => makeBrief(r.keyword)} title="Blog brief — title options, outline and FAQs">Brief</button></td>
             </tr>))}
           </tbody></table></div>
         <div className="kwCards bulkCards">{bulkRows.map(r => (
@@ -704,6 +705,9 @@ export default function App() {
               <div className="kwMetric"><span>Questions</span><strong className="kwMetricVal">{r.question_count}</strong></div>
               <div className="kwMetric"><span>Relevance</span><strong className="kwMetricVal">{r.relevance_score}</strong></div>
               <div className="kwMetric"><span>Words</span><strong className="kwMetricVal">{r.word_count}</strong></div>
+            </div>
+            <div className="kwCardFoot">
+              <button className="miniBtn bulkBriefBtn" onClick={() => makeBrief(r.keyword)}>Brief — titles & outline</button>
             </div>
           </article>))}
         </div>

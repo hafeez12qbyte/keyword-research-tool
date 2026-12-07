@@ -269,6 +269,7 @@ footer .disclaimer{font-weight:600;color:var(--text)}
   .kwSel input{width:22px;height:22px;flex:none;accent-color:var(--amber)}
   .kwActions{display:flex;gap:8px;margin-left:auto}
   .kwActions .miniBtn,.kwActions .saveBtn{min-height:44px;padding:10px 16px;font-size:.9rem}
+  .bulkBriefBtn{flex:1;min-height:44px;padding:10px 16px;font-size:.9rem}
   /* gap table: two columns fit the screen, no sideways scroll */
   .gapTableWrap table{min-width:0}
   .gapTableWrap td,.gapTableWrap th{overflow-wrap:anywhere}
