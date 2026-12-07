@@ -5,7 +5,7 @@ Sources tested live 2026-12-06 from build VM:
  - Bing osjson: MIXED — urllib probe returned 204 empty, but via the app httpx client it returned suggestions in the live smoke test; handled gracefully either way, never crashes search.
  - DuckDuckGo ac (v3): WORKED (200, suggestions) — wired in as the 4th source on a bounded subset of queries, same graceful-failure handling.
 v3 additions: optional "deep" research (full A-Z letter expansion, ~103 upstream calls max vs 63 normal); GET /api/trends from the Google Trends daily RSS (US) — a headlines panel only, traffic strings exactly as published, cached 30 min, failure returns an empty list; SoloBiz RSS integration — research rows gain "covered_by" when a published SoloBiz post already covers the keyword, and /api/brief gains "internal_links" with real published post titles/URLs (feed cached 30 min, failure silently disables both).
-Security hardening (2026-12-06): NO CORS middleware (same-origin app; local dev via Vite proxy); per-IP in-memory rate limits (research 10/min, brief 20/min, 429) + 16 KB body cap (413) — serverless per-instance best-effort; seed/keyword capped at 100 chars; feed fetches capped at 1 MB / 200 items and parsed with DOCTYPE/ENTITY rejection (XXE / billion-laughs guard); feed post URLs are sanitised in the backend — only https://solobizaitools.blogspot.com links are ever returned in covered_by / internal_links; a global handler returns generic error messages (no exception text). Response security headers (CSP, nosniff, frame denial, etc.) are set at the edge in deploy/vercel.json. No user-supplied URL is ever fetched: upstreams are fixed hosts only (Google/YouTube/Bing/DuckDuckGo suggest, Google Trends RSS, SoloBiz Blogger RSS) — no SSRF surface.
+Security hardening (2026-12-06): NO CORS middleware (same-origin app; local dev via Vite proxy); per-IP in-memory rate limits (research 10/min, brief 20/min, 429) + 16 KB body cap (413) — serverless per-instance best-effort; seed/keyword capped at 100 chars; feed fetches capped at 1 MB / 200 items and parsed with DOCTYPE/ENTITY rejection (XXE / billion-laughs guard); feed post URLs are sanitised in the backend — only https://solobizaitools.blogspot.com links are ever returned in covered_by / internal_links; a global handler returns generic error messages (no exception text). Response security headers (CSP, nosniff, frame denial, etc.) are set at the edge in deploy/vercel.json. In v1-v4 no user-supplied URL was ever fetched (upstreams were fixed hosts only). v5's /api/gap is the single exception, and only through its SSRF guard stack — see the v5 notes below.
 Heuristics v2 (documented, estimates only) — fixes v1's flat scores, missing relevance and broken clusters:
  Difficulty 0-100 (varies per keyword, never one value per type): base by word count (1:88,2:74,3:60,4:48,5:38,6:31,7:26,8+:22), minus specificity (each content word beyond 2: -2, cap -6), plus competition signals: +4 per extra source (cap +8), commercial modifier +10/+6/+3 by length, year term +4, transactional +5, navigational +12, question -6, comparison -8, head-term likeness (seed + <=1 extra word +14, +2 words +6), autocomplete rank (best suggestion slot: +4 at rank 0 down to +0 at rank 4+); clamp 5-95.
  Relevance 0-100 (new): start 55; +6 exact seed-phrase containment (+3 all seed words, -8 partial, -18 none); +7 per extra source (cap +14); autocomplete rank (+6 at rank 0 down to +0 at rank 6+); blog-fit words +5 each (cap +20) and phrases ('worth it' +6, 'how to' +4); year +4; 'for <audience>' +8 known audience / +3 other; product vocab +4 each (cap +8); penalties: off-topic category (sports/gaming/entertainment/emergency) -30 per category UNLESS the seed itself is in that category, geo-specific word -34 (unless seed has one), non-English language word -34 (v2.1, unless the seed names that language — the blog is English), digit+time-unit giveaway phrasing -18, navigational intent -12; clamp 0-100.
@@ -17,17 +17,23 @@ v4 additions (2026-12-06):
  - POST /api/serp: live SERP difficulty from the REAL top-10 results (Bing HTML first, DuckDuckGo HTML fallback; 8s timeout, 1MB cap, 15-min cache, 20/min rate limit). serp_difficulty 0-100 = clamp(25 + 5.5*big_domain_count + 3.0*title_match_count + 2.0*distinct_domains - 1.5*duplicate_domains, 5, 95) — big domains are a curated ~60-domain authority set shipped in code (BIG_AUTHORITY_DOMAINS). result_count is returned only when the engine page itself prints it, else null. Fetch failure -> 200 {"available": false} (fail soft).
  - POST /api/interest: Google Trends RELATIVE interest (0-100, explicitly NOT search volume) via the public explore -> widgetdata/multiline flow, geo = selected country, 12-month range, 30-min cache, 20/min rate limit. Google 429s datacenter IPs often — any failure returns per-keyword {"available": false} with HTTP 200 (fail soft). HARD DEADLINE, THREAD-ISOLATED: the whole sync flow runs in a worker thread (asyncio.to_thread) under a 12s budget (INTEREST_DEADLINE; per-call httpx timeouts connect 3s / read 5s inside the thread, no retries). From some IPs (Vercel's included) Trends stalls inside the transport instead of failing, and an in-loop asyncio.wait_for around the async client did NOT return there — the deadline was only ever a cooperative request to the same event loop/transport that was stuck. The endpoint now awaits the thread with wait_for: at the deadline it returns {"available": false} whether or not the thread ever finishes (a stuck thread is abandoned, its result discarded); unavailable results are cached 5 min so repeat clicks don't each burn the full budget. HOSTED SHORT-CIRCUIT (added after conclusive live evidence): on Vercel the endpoint never runs that flow at all — POST /api/interest never responded there (30s/45s/75s probes, even for an invalid body, while GET on the same route answered in 0.5s), under BOTH timeout architectures, so Trends' explore/widgetdata endpoints tarpit Vercel's egress in a phase no in-app timeout survives on that runtime. When _on_vercel() is true the endpoint returns HTTP 200 immediately — every keyword {"available": false} plus note "interest unavailable on hosted deployment" — with NO network call and NO thread; the thread-isolated flow runs only when self-hosted/local, where it works.
  - POST /api/bulk: light analysis of up to 50 user-supplied keywords (6/min rate limit): variant/question counts from <=6 Google Suggest calls per keyword, heuristics computed against each keyword itself, covered_by from the SoloBiz index.
+v5 additions (2026-12-07):
+ - Reddit as a 7th autocomplete-style source (public search.json post titles, bounded first-8 subset like Amazon/Wikipedia; descriptive User-Agent). Reddit 403/429s datacenter IPs (verified 403 from the build VM) — the source fails soft per-source and reports its real status in /api/sources. Research upstream budget: 87 calls max normal, 127 deep.
+ - Full SoloBiz inventory: covered_by / internal links / gap now use get_inventory() — the blog's own sitemap (all post URLs, slug-derived titles) merged with the RSS feed (real titles win for the same URL), cached 30 min, fail-soft to RSS-only when the sitemap cannot be fetched. Research/bulk stats report own_posts_count.
+ - POST /api/rank: rank checker. Bing SERP pages 1-5 (first= pagination, ~top 50, stop early when found) scanned for the target domain (exact host or any subdomain). 10/min rate limit, 10-min cache. Fail soft when Bing blocks.
+ - POST /api/gap: competitor content-gap (lite). Fetches a competitor's sitemap behind a strict SSRF guard stack (see _assert_public_url: http/https only, no IP-literal hosts, DNS resolution checked — ANY private/loopback/link-local/reserved address rejects the URL, re-validated on every redirect, max 3 redirects, ports 80/443 only, 2 MB per file, XML/text content types only). Topics are derived from URL slugs; a topic is a gap when the existing covered-matcher finds no matching own post. 6/min rate limit. This is the ONLY endpoint that fetches a user-supplied URL, and only through that guard stack (the v3 note "no user-supplied URL is ever fetched" applied to v1-v4; v5 supersedes it for this endpoint only). Known residual: DNS is re-resolved by the HTTP client at connect time, so a hostile DNS could in theory rebind between check and connect (TOCTOU) — accepted and documented in the README; the response is only ever parsed as a sitemap, never rendered.
+ - POST /api/wikiviews: REAL Wikipedia demand signal — monthly pageviews of the matching English Wikipedia article from the official Wikimedia REST API, last 12 complete months. Labelled everywhere "Wikipedia article views — a demand signal, not search volume". 20/min rate limit, 6h cache, fail soft.
 """
-import asyncio, base64, html as html_lib, json, os, re, ssl, time
+import asyncio, base64, datetime, html as html_lib, ipaddress, json, os, re, socket, ssl, time
 import xml.etree.ElementTree as ET
-from urllib.parse import unquote, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 PROXY = os.environ.get('https_proxy') or os.environ.get('HTTPS_PROXY') or None
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Keyword Research API", version="4.0.0")
+app = FastAPI(title="Keyword Research API", version="5.0.0")
 # SECURITY: no CORS middleware at all. The frontend is same-origin in production
 # (Vercel serves the SPA and /api from one origin) and local dev goes through the
 # Vite proxy, so no cross-origin access is needed — browsers get no
@@ -37,7 +43,7 @@ app = FastAPI(title="Keyword Research API", version="4.0.0")
 # Serverless caveat: on Vercel each function instance keeps its own counters, so
 # this is best-effort throttling per instance, not a global quota (see README).
 RL_WINDOW=60.0
-RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6}  # requests per window per IP
+RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20}  # requests per window per IP
 MAX_BODY_BYTES=16384
 _rl_hits={}
 def _client_ip(request):
@@ -177,6 +183,32 @@ async def fetch_wikipedia(client,q):
     except Exception:
         return []
 
+# --- v5: Reddit as a 7th source. Candidates are post TITLES from the public
+# search.json endpoint (Reddit asks for a descriptive, unique User-Agent).
+# Reddit frequently answers 403/429 to datacenter IPs (verified 403 from the
+# build VM): any non-200 or network error yields [] — the source fails soft
+# per-source like the others and /api/sources reports its real status.
+REDDIT_UA={"User-Agent":"web:keyword-research-tool:v5.0 (free keyword research for bloggers)"}
+def parse_reddit(data):
+    if not isinstance(data,dict): return []
+    children=((data.get("data") or {}).get("children")) or []
+    out=[]
+    for ch in children:
+        if not isinstance(ch,dict): continue
+        title=((ch.get("data") or {}).get("title"))
+        if not isinstance(title,str): continue
+        title=" ".join(title.split())
+        if 3<=len(title)<=120: out.append(title)
+    return out
+
+async def fetch_reddit(client,q):
+    try:
+        r=await client.get("https://www.reddit.com/search.json",params={"q":q,"sort":"relevance","limit":25,"restrict_sr":0},headers=REDDIT_UA,timeout=TIMEOUT)
+        if r.status_code!=200: return []
+        return parse_reddit(r.json())
+    except Exception:
+        return []
+
 async def check_source(client,name):
     try:
         if name=="bing":
@@ -189,6 +221,8 @@ async def check_source(client,name):
             res=await fetch_amazon(client,"ai tools")
         elif name=="wikipedia":
             res=await fetch_wikipedia(client,"ai tools")
+        elif name=="reddit":
+            res=await fetch_reddit(client,"ai tools")
         else:
             res=await fetch_google(client,"ai tools")
         return bool(res)
@@ -278,6 +312,119 @@ async def get_posts(client):
         return _posts_cache["data"]
     if data: _posts_cache.update({"at":now,"data":data})
     return _posts_cache["data"]
+
+# --- v5: sitemap machinery + FULL SoloBiz inventory. The RSS feed only ever
+# carries recent posts; the blog sitemap lists every published post. The
+# inventory merges both: sitemap URLs with titles derived from their slugs,
+# with the real RSS title winning whenever the same URL appears in the feed.
+# Cached 30 min; if the sitemap cannot be fetched the inventory silently
+# degrades to the RSS-only list (the pre-v5 behaviour).
+SOLOBIZ_SITEMAP_URL="https://solobizaitools.blogspot.com/sitemap.xml"
+MAX_SITEMAP_BYTES=2_000_000
+_inventory_cache={"at":0.0,"data":[]}
+
+def parse_sitemap(xml_text):
+    # Returns (post_urls, child_sitemap_urls). Parsed with the same defensive
+    # _parse_xml as the feeds (size cap + DOCTYPE/ENTITY rejection).
+    root=_parse_xml(xml_text)
+    if root is None: return [], []
+    kind=root.tag.rsplit("}",1)[-1].lower()
+    locs=[]
+    for el in root.iter():
+        if el.tag.rsplit("}",1)[-1].lower()=="loc" and el.text:
+            locs.append(el.text.strip())
+    if kind=="sitemapindex": return [], locs
+    return locs, []
+
+async def _walk_sitemap(fetch_one, start_url, max_files=10, max_urls=2000):
+    # fetch_one(url) -> xml text, raising ValueError on failure. A failure on
+    # the FIRST file propagates; failures on child sitemaps are skipped.
+    queue=[start_url]; seen=set(); urls=[]; files=0; first=True
+    while queue and files<max_files and len(urls)<max_urls:
+        current=queue.pop(0)
+        if current in seen: continue
+        seen.add(current); files+=1
+        try:
+            text=await fetch_one(current)
+        except ValueError:
+            if first: raise
+            continue
+        first=False
+        found, children=parse_sitemap(text)
+        for u in found:
+            if len(urls)>=max_urls: break
+            urls.append(u)
+        for c in children:
+            if c not in seen: queue.append(c)
+    return urls
+
+# Post-like URL filter — skip rules (documented): the homepage itself,
+# taxonomy/pagination/feed/search paths (/tag/, /category/, /page/, /feeds/,
+# /search/, /author/, /label/), Blogger static pages (/p/...), and file URLs
+# ending in a media/XML/code extension. Everything else counts as a post.
+SITEMAP_SKIP_SEGMENTS={"tag","category","categories","page","feeds","search","author","label"}
+SITEMAP_SKIP_EXTENSIONS=(".xml",".jpg",".jpeg",".png",".gif",".webp",".svg",".css",".js",".ico",".pdf")
+def is_post_url(url):
+    try: u=urlparse(url)
+    except Exception: return False
+    path=u.path or "/"
+    if path in ("","/"): return False
+    low=path.lower()
+    if low.endswith(SITEMAP_SKIP_EXTENSIONS): return False
+    segments=[s for s in low.split("/") if s]
+    if not segments: return False
+    if segments[0]=="p": return False  # Blogger static page, not a post
+    if any(s in SITEMAP_SKIP_SEGMENTS for s in segments): return False
+    return True
+
+def topic_from_url(url):
+    # Topic title from the URL slug: last path segment (Blogger date prefixes
+    # /2026/12/ are separate segments, so they never reach the slug), minus a
+    # .html or other extension, hyphens/underscores -> spaces.
+    try: path=urlparse(url).path
+    except Exception: return ""
+    segments=[s for s in path.split("/") if s]
+    if not segments: return ""
+    slug=unquote(segments[-1])
+    if slug.lower().endswith(".html"): slug=slug[:-5]
+    elif "." in slug: slug=slug.rsplit(".",1)[0]
+    return " ".join(slug.replace("-"," ").replace("_"," ").split())
+
+async def get_sitemap_posts(client):
+    # SoloBiz posts from the blog's own sitemap (fixed trusted host, plain
+    # fetch — the SSRF guard stack is for user-supplied URLs in /api/gap).
+    async def fetch_one(u):
+        r=await client.get(u,headers=UA,timeout=10.0)
+        if r.status_code!=200 or len(r.content)>MAX_SITEMAP_BYTES:
+            raise ValueError("sitemap fetch failed")
+        return r.text
+    try:
+        urls=await _walk_sitemap(fetch_one, SOLOBIZ_SITEMAP_URL, max_files=12, max_urls=2000)
+    except Exception:
+        return []
+    out=[]
+    for u in urls:
+        if not is_post_url(u): continue
+        post=_safe_post(topic_from_url(u), u)
+        if post: out.append(post)
+    return out
+
+async def get_inventory(client):
+    # Full blog inventory = sitemap posts merged with RSS posts (RSS title
+    # wins for the same URL). Fail-soft: any sitemap problem leaves RSS only.
+    now=time.time()
+    if _inventory_cache["data"] and now-_inventory_cache["at"]<CACHE_TTL: return _inventory_cache["data"]
+    rss=await get_posts(client)
+    try:
+        sitemap_posts=await get_sitemap_posts(client)
+    except Exception:
+        sitemap_posts=[]
+    by_url={}
+    for p in sitemap_posts: by_url[p["url"]]=p
+    for p in rss: by_url[p["url"]]=p
+    data=list(by_url.values())
+    if data: _inventory_cache.update({"at":now,"data":data})
+    return data
 
 # --- SoloBiz coverage matching. Content tokens = keyword words minus stopwords.
 # A keyword is "covered" by a post when >=60% of its (unique) content tokens appear
@@ -468,7 +615,7 @@ def health(): return {"ok":True,"service":"keyword-research"}
 @app.get("/api/sources")
 async def sources():
     async with _new_client() as client:
-        g,y,b,d,am,w = await asyncio.gather(check_source(client,"google"), check_source(client,"youtube"), check_source(client,"bing"), check_source(client,"duckduckgo"), check_source(client,"amazon"), check_source(client,"wikipedia"))
+        g,y,b,d,am,w,rd = await asyncio.gather(check_source(client,"google"), check_source(client,"youtube"), check_source(client,"bing"), check_source(client,"duckduckgo"), check_source(client,"amazon"), check_source(client,"wikipedia"), check_source(client,"reddit"))
     return {"sources":[
         {"name":"google","live":g,"note":"Google Suggest autocomplete"},
         {"name":"youtube","live":y,"note":"YouTube Suggest autocomplete"},
@@ -476,6 +623,7 @@ async def sources():
         {"name":"duckduckgo","live":d,"note":"DuckDuckGo autocomplete"},
         {"name":"amazon","live":am,"note":"Amazon completion suggestions"},
         {"name":"wikipedia","live":w,"note":"Wikipedia opensearch titles"},
+        {"name":"reddit","live":rd,"note":"Reddit search post titles (often blocked from datacenter IPs)"},
     ]}
 
 @app.get("/api/trends")
@@ -503,19 +651,20 @@ async def research(body: ResearchIn):
             if rank<results[key]["best_rank"]: results[key]["best_rank"]=rank
     async with _new_client() as client:
         tasks=[]
-        # Google: all queries; YouTube: first 14; Bing, DuckDuckGo, Amazon and
-        # Wikipedia: first 8 each (all graceful). Normal (33 queries): 79 upstream
-        # max. Deep (73 queries): 119 upstream max.
+        # Google: all queries; YouTube: first 14; Bing, DuckDuckGo, Amazon,
+        # Wikipedia and Reddit: first 8 each (all graceful). Normal (33
+        # queries): 87 upstream max. Deep (73 queries): 127 upstream max.
         for q in queries: tasks.append(("google", fetch_google(client,q,cfg=cfg)))
         for q in queries[:14]: tasks.append(("youtube", fetch_google(client,q,ds="yt",cfg=cfg)))
         for q in queries[:8]: tasks.append(("bing", fetch_bing(client,q,cfg=cfg)))
         for q in queries[:8]: tasks.append(("duckduckgo", fetch_ddg(client,q,cfg=cfg)))
         for q in queries[:8]: tasks.append(("amazon", fetch_amazon(client,q,cfg=cfg)))
         for q in queries[:8]: tasks.append(("wikipedia", fetch_wikipedia(client,q)))
+        for q in queries[:8]: tasks.append(("reddit", fetch_reddit(client,q)))
         gathered=await asyncio.gather(*[t[1] for t in tasks], return_exceptions=True)
         for (source,_), res in zip(tasks, gathered):
             if isinstance(res, list): add(res, source)
-        posts=await get_posts(client)
+        posts=await get_inventory(client)
     add([seed],"google")
     rows=[]
     for key, item in results.items():
@@ -528,7 +677,7 @@ async def research(body: ResearchIn):
         rows.append({"keyword":kw,"sources":sorted(item["sources"]),"type":typ,"intent":intent,"word_count":wc,"difficulty":diff,"opportunity_score":opp,"relevance_score":rel,"cluster":cluster_for(kw,seed),"covered_by":covered_for(kw,posts)})
     rows.sort(key=lambda r:(-r["opportunity_score"], r["keyword"]))
     clusters=sorted(set(r["cluster"] for r in rows))
-    stats={"total":len(rows),"questions":sum(1 for r in rows if r["type"]=="question"),"avg_opportunity":round(sum(r["opportunity_score"] for r in rows)/len(rows),1) if rows else 0,"clusters":len(clusters),"sources_used":sorted(set(s for r in rows for s in r["sources"])),"covered":sum(1 for r in rows if r["covered_by"])}
+    stats={"total":len(rows),"questions":sum(1 for r in rows if r["type"]=="question"),"avg_opportunity":round(sum(r["opportunity_score"] for r in rows)/len(rows),1) if rows else 0,"clusters":len(clusters),"sources_used":sorted(set(s for r in rows for s in r["sources"])),"covered":sum(1 for r in rows if r["covered_by"]),"own_posts_count":len(posts)}
     return {"seed":seed,"deep":body.deep,"country":country_code(body.country),"keywords":rows,"stats":stats,"clusters":clusters,"note":"No fake volume — scores are estimates from free signals."}
 
 @app.post("/api/brief")
@@ -537,7 +686,7 @@ async def brief(body: BriefIn):
     if len(kw)<3: raise HTTPException(status_code=400, detail="Keyword must be at least 3 characters.")
     if len(kw)>100: raise HTTPException(status_code=400, detail="Keyword is too long (max 100 characters).")
     async with _new_client() as client:
-        posts=await get_posts(client)
+        posts=await get_inventory(client)
     internal_links=internal_links_for(kw, posts)
     title_kw=kw[0].upper()+kw[1:] if kw else kw
     titles=[f"{title_kw}: A Practical Guide for 2026", f"{title_kw} — What Actually Works (With Examples)", f"How to Get Started With {title_kw} (Step-by-Step)"]
@@ -915,7 +1064,7 @@ async def bulk(body: BulkIn):
     if len(kws)>50: raise HTTPException(status_code=400, detail="Bulk analysis is capped at 50 keywords per run.")
     cfg=country_cfg(body.country)
     async with _new_client() as client:
-        posts=await get_posts(client)
+        posts=await get_inventory(client)
         sem=asyncio.Semaphore(5)
         async def run_one(kw):
             async with sem:
@@ -923,5 +1072,338 @@ async def bulk(body: BulkIn):
                 except Exception: return _bulk_row(kw,0,0,posts)
         rows=await asyncio.gather(*[run_one(k) for k in kws])
     rows=sorted(rows, key=lambda r:(-r["opportunity_score"], r["keyword"]))
-    return {"country":country_code(body.country),"keywords":rows,"stats":{"total":len(rows)},
+    return {"country":country_code(body.country),"keywords":rows,"stats":{"total":len(rows),"own_posts_count":len(posts)},
             "note":"Light analysis: variant counts come from Google autocomplete only; scores are the same documented estimates as research, computed against each keyword itself. No volume/CPC."}
+
+
+# ================= v5: rank checker =================
+# Scans Bing SERP pages 1-5 (first= pagination, ~top 50, stop early when the
+# domain is found) for the target domain. A result matches when its host is
+# the target domain or any subdomain of it. Positions are counted across
+# pages in order (duplicate URLs across pages are counted once). This is a
+# live public signal at check time — Bing's results for this server, not a
+# tracked ranking history and not Google's results.
+RANK_CACHE_TTL=600.0
+RANK_MAX_PAGES=5
+_rank_cache={}
+_DOMAIN_LABEL=r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+DOMAIN_RE=re.compile(r"^(?=.{1,253}$)(?:" + _DOMAIN_LABEL + r"\.)+[a-z]{2,}$")
+
+def normalize_domain(raw):
+    # Accepts a bare domain or a pasted URL: strips scheme, credentials,
+    # port, path/query and a leading www. Returns None when what remains is
+    # not a plausible public domain.
+    s=str(raw or "").strip().lower()
+    if not s: return None
+    if "://" in s:
+        try: s=urlparse(s).hostname or ""
+        except Exception: return None
+    else:
+        s=s.split("/")[0].split("?")[0].split("#")[0]
+        s=s.rsplit("@",1)[-1]  # drop any userinfo
+        s=s.split(":")[0]      # drop any port
+    if s.startswith("www."): s=s[4:]
+    s=s.strip(".")
+    return s if DOMAIN_RE.match(s) else None
+
+def _domain_matches(host, target):
+    return host==target or host.endswith("."+target)
+
+async def fetch_rank(client, kw, target, cfg=None):
+    cfg=cfg or country_cfg("US")
+    seen=set(); results=[]; found=None
+    for page in range(RANK_MAX_PAGES):
+        first=page*10+1
+        page_results=None
+        # One retry per page: Bing intermittently serves a soft-block page
+        # under rapid paginated requests; a single paused retry recovers
+        # most of those without hammering.
+        for attempt in range(2):
+            try:
+                r=await client.get("https://www.bing.com/search", params={"q":kw,"count":"10","first":str(first),"mkt":cfg["bing_mkt"]}, headers=BROWSER_UA, timeout=SERP_TIMEOUT)
+                if r.status_code==200 and len(r.content)<=SERP_MAX_BYTES:
+                    parsed,_count=parse_bing_serp(r.text)
+                    if parsed: page_results=parsed; break
+            except Exception:
+                pass
+            if attempt==0: await asyncio.sleep(1.0)
+        if page_results is None:
+            if page==0: return {"keyword":kw,"domain":target,"available":False,"reason":"Live search results could not be fetched right now — try again shortly."}
+            break
+        new_on_page=0
+        for item in page_results:
+            if item["url"] in seen: continue
+            seen.add(item["url"]); new_on_page+=1
+            results.append({"position":len(results)+1,"title":item["title"],"url":item["url"],"domain":item["domain"]})
+            if found is None and _domain_matches(item["domain"], target):
+                found=results[-1]
+        if found is not None: break
+        # Bing sometimes ignores pagination for datacenter IPs and re-serves
+        # page 1 (verified from the build VM): a page with zero NEW urls
+        # means deeper pages will repeat too — stop and report the honest
+        # checked count instead of pretending 50 were scanned.
+        if page>0 and new_on_page==0: break
+    if not results:
+        return {"keyword":kw,"domain":target,"available":False,"reason":"Live search results could not be fetched right now — try again shortly."}
+    out={"keyword":kw,"domain":target,"available":True,"found":found is not None,
+         "position":found["position"] if found else None,
+         "page":((found["position"]-1)//10)+1 if found else None,
+         "url":found["url"] if found else None,
+         "title":found["title"] if found else None,
+         "checked":len(results),"top10":results[:10],
+         "note":"Position in Bing's live results at check time (this server's view) — not a tracked ranking and not Google data."}
+    return out
+
+class RankIn(BaseModel):
+    keyword: str
+    domain: str
+    country: str = "US"
+
+@app.post("/api/rank")
+async def rank(body: RankIn):
+    kw=" ".join(body.keyword.strip().split())
+    if len(kw)<3: raise HTTPException(status_code=400, detail="Keyword must be at least 3 characters.")
+    if len(kw)>100: raise HTTPException(status_code=400, detail="Keyword is too long (max 100 characters).")
+    target=normalize_domain(body.domain)
+    if not target: raise HTTPException(status_code=400, detail="Enter a valid domain like example.com (no http:// needed).")
+    code=country_code(body.country)
+    key=(kw.lower(), target, code); now=time.time()
+    cached=_rank_cache.get(key)
+    if cached and now-cached["at"]<RANK_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        data=await fetch_rank(client, kw, target, country_cfg(code))
+    data["country"]=code
+    if data.get("available"): _rank_cache[key]={"at":now,"data":data}
+    return data
+
+# ================= v5: competitor content gap (SSRF-guarded) =================
+# This endpoint fetches a USER-SUPPLIED URL from a public tool, so every fetch
+# goes through the guard stack in _assert_public_url + _fetch_guarded:
+#   - scheme http/https only; ports 80/443 only; no credentials in the URL
+#   - the host must NOT be an IP literal (domains only)
+#   - the host is resolved and EVERY resolved address must be public — any
+#     private / loopback / link-local / reserved / multicast address rejects
+#   - redirects are followed manually (max 3) and the target is re-validated
+#     (including a fresh DNS check) on every hop
+#   - per-file size cap 2 MB (streamed, aborts mid-download), 10 s timeouts
+#   - content type must be XML or text
+#   - the XML itself goes through the DOCTYPE/ENTITY-rejecting parser
+# Residual (documented in README): DNS is checked, then the HTTP client
+# resolves again at connect time — a hostile authoritative DNS could rebind
+# between the two (TOCTOU). Accepted because the response is only parsed as
+# a sitemap and never rendered or executed.
+GAP_CACHE_TTL=1800.0
+GAP_MAX_BYTES=2_000_000
+GAP_MAX_FILES=10
+GAP_MAX_URLS=2000
+_gap_cache={}
+
+def _is_public_ip(ip_str):
+    try: ip=ipaddress.ip_address(ip_str)
+    except Exception: return False
+    return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified)
+
+async def _host_ips(host, port):
+    try:
+        infos=await asyncio.wait_for(asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM), timeout=5.0)
+    except Exception:
+        return []
+    return sorted({info[4][0] for info in infos})
+
+async def _assert_public_url(url):
+    # Raises ValueError with a plain, user-safe message when the URL is not
+    # an allowed public address. Returns the parsed URL on success.
+    try: u=urlparse(url)
+    except Exception: raise ValueError("That URL could not be parsed.")
+    if u.scheme not in ("http","https"): raise ValueError("Only http(s) URLs are allowed.")
+    if u.username or u.password: raise ValueError("URLs with credentials are not allowed.")
+    host=(u.hostname or "").lower()
+    if not host: raise ValueError("That URL has no host.")
+    is_ip=True
+    try: ipaddress.ip_address(host)
+    except Exception: is_ip=False
+    if is_ip: raise ValueError("IP addresses are not allowed — enter a website domain instead.")
+    try: port=u.port
+    except Exception: raise ValueError("That URL has an invalid port.")
+    if port is not None and port not in (80,443): raise ValueError("Only ports 80 and 443 are allowed.")
+    ips=await _host_ips(host, port or (443 if u.scheme=="https" else 80))
+    if not ips: raise ValueError("That host could not be resolved.")
+    for ip in ips:
+        if not _is_public_ip(ip): raise ValueError("That address is not allowed.")
+    return u
+
+async def _fetch_guarded(client, url, max_bytes=GAP_MAX_BYTES, timeout=10.0):
+    # Guarded fetch with manual redirect handling: the target URL is
+    # re-validated (scheme/host/port + fresh DNS check) on EVERY hop.
+    current=url
+    for hop in range(4):  # initial request + up to 3 redirects
+        await _assert_public_url(current)
+        try:
+            async with client.stream("GET", current, headers=BROWSER_UA, timeout=timeout, follow_redirects=False) as r:
+                if r.status_code in (301,302,303,307,308):
+                    loc=r.headers.get("location")
+                    if not loc: raise ValueError("The site redirected without a destination.")
+                    if hop==3: raise ValueError("Too many redirects.")
+                    current=urljoin(current, loc)
+                    continue
+                if r.status_code!=200: raise ValueError(f"The site answered with status {r.status_code}.")
+                ctype=(r.headers.get("content-type") or "").lower()
+                if "xml" not in ctype and "text" not in ctype:
+                    raise ValueError("That URL did not return an XML or text document.")
+                body=b""
+                async for chunk in r.aiter_bytes():
+                    body+=chunk
+                    if len(body)>max_bytes: raise ValueError("That document is too large.")
+                return body.decode("utf-8","ignore")
+        except ValueError:
+            raise
+        except Exception:
+            raise ValueError("That site could not be fetched.")
+    raise ValueError("Too many redirects.")
+
+async def get_competitor_posts(client, start_url):
+    now=time.time()
+    cached=_gap_cache.get(start_url)
+    if cached and now-cached["at"]<GAP_CACHE_TTL: return cached["data"]
+    async def fetch_one(u):
+        return await _fetch_guarded(client, u)
+    urls=await _walk_sitemap(fetch_one, start_url, max_files=GAP_MAX_FILES, max_urls=GAP_MAX_URLS)
+    posts=[]; seen=set()
+    for u in urls:
+        if u in seen: continue
+        seen.add(u)
+        if not is_post_url(u): continue
+        topic=topic_from_url(u)
+        if topic: posts.append({"topic":topic,"url":u})
+    if posts: _gap_cache[start_url]={"at":now,"data":posts}
+    return posts
+
+class GapIn(BaseModel):
+    url: str
+    limit: int | None = None
+
+@app.post("/api/gap")
+async def gap(body: GapIn):
+    raw=str(body.url or "").strip()
+    if len(raw)<4: raise HTTPException(status_code=400, detail="Enter a competitor website URL.")
+    if len(raw)>500: raise HTTPException(status_code=400, detail="That URL is too long (max 500 characters).")
+    if "://" not in raw: raw="https://"+raw
+    try:
+        parsed=await _assert_public_url(raw)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if (parsed.path or "").lower().endswith(".xml"):
+        start_url=raw
+    else:
+        origin=f"{parsed.scheme}://{parsed.hostname}"
+        if parsed.port: origin+=f":{parsed.port}"
+        start_url=origin+"/sitemap.xml"
+    limit=body.limit if isinstance(body.limit,int) else 200
+    limit=max(1, min(500, limit))
+    async with _new_client() as client:
+        try:
+            comp_posts=await get_competitor_posts(client, start_url)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        own=await get_inventory(client)
+    gaps=[p for p in comp_posts if covered_for(p["topic"], own) is None]
+    gaps.sort(key=lambda p:(-len(p["topic"].split()), p["topic"]))
+    return {"competitor":{"url":raw,"posts_found":len(comp_posts),"sample":[p["topic"] for p in comp_posts[:10]]},
+            "gaps":[{"topic":p["topic"],"url":p["url"]} for p in gaps[:limit]],
+            "gaps_total":len(gaps),"own_posts_count":len(own),
+            "note":"Topics are derived from the competitor's sitemap URL slugs and matched against your blog's posts with the same coverage matcher as Covered badges — a gap means no own post title matches the topic, not that the topic has search volume."}
+
+# ================= v5: Wikipedia pageviews (real demand signal) =================
+# Monthly pageviews of the matching English Wikipedia article, from the
+# official Wikimedia REST API — REAL counted views of that article. This is
+# a demand signal for the topic, NOT Google search volume for the keyword,
+# and it is labelled that way everywhere it appears.
+WIKIVIEWS_LABEL="Wikipedia article views — a demand signal, not search volume"
+WIKIVIEWS_CACHE_TTL=21600.0
+_wikiviews_cache={}
+
+async def fetch_wikipedia_candidates(client, q):
+    # Opensearch with URLs: [(title, url), ...] in relevance order.
+    try:
+        r=await client.get("https://en.wikipedia.org/w/api.php",params={"action":"opensearch","search":q,"limit":10,"namespace":0,"format":"json"},headers=UA,timeout=TIMEOUT)
+        if r.status_code!=200: return []
+        data=r.json()
+    except Exception:
+        return []
+    if not (isinstance(data,list) and len(data)>3 and isinstance(data[1],list) and isinstance(data[3],list)):
+        return []
+    return [(t,u) for t,u in zip(data[1],data[3]) if isinstance(t,str) and isinstance(u,str)]
+
+def _wiki_norm(text):
+    return " ".join(re.findall(r"[a-z0-9]+", str(text).lower().replace("_"," ")))
+
+def wiki_title_matches(keyword, title):
+    # Strong match only: normalised title equals the keyword, or one side's
+    # token set contains the other's. Anything weaker returns no data at
+    # all — a wrong article's views would be a fake signal.
+    nk=_wiki_norm(keyword); nt=_wiki_norm(title)
+    if not nk or not nt: return False
+    if nk==nt: return True
+    kw_set=set(nk.split()); title_set=set(nt.split())
+    return kw_set<=title_set or title_set<=kw_set
+
+def parse_pageviews(data):
+    items=(data or {}).get("items") if isinstance(data,dict) else None
+    if not isinstance(items,list): return []
+    months=[]
+    for it in items:
+        if not isinstance(it,dict): continue
+        ts=str(it.get("timestamp") or ""); views=it.get("views")
+        if len(ts)>=6 and isinstance(views,(int,float)):
+            months.append({"month":f"{ts[:4]}-{ts[4:6]}","views":int(views)})
+    months.sort(key=lambda m: m["month"])
+    return months
+
+async def fetch_wikiviews(client, kw):
+    candidates=await fetch_wikipedia_candidates(client, kw)
+    match=None
+    for title,url in candidates:
+        if wiki_title_matches(kw, title): match=(title,url); break
+    if not match:
+        return {"keyword":kw,"available":False,"reason":"no matching article","label":WIKIVIEWS_LABEL}
+    title,article_url=match
+    # Last 12 COMPLETE months: ask for a 13-month window ending on the 1st
+    # of the current month, then keep the trailing 12 monthly items.
+    today=datetime.date.today()
+    end_first=today.replace(day=1)
+    start_year=end_first.year-1; start_month=end_first.month
+    start_first=datetime.date(start_year, start_month, 1)
+    article_path=quote(title.replace(" ","_"), safe="")
+    api_url=(f"https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/"
+             f"all-access/all-agents/{article_path}/monthly/{start_first.strftime('%Y%m%d')}00/{end_first.strftime('%Y%m%d')}00")
+    try:
+        r=await client.get(api_url,headers=UA,timeout=10.0)
+        if r.status_code!=200:
+            return {"keyword":kw,"available":False,"reason":"pageview data unavailable","label":WIKIVIEWS_LABEL}
+        months=parse_pageviews(r.json())[-12:]
+    except Exception:
+        return {"keyword":kw,"available":False,"reason":"pageview data unavailable","label":WIKIVIEWS_LABEL}
+    if not months:
+        return {"keyword":kw,"available":False,"reason":"pageview data unavailable","label":WIKIVIEWS_LABEL}
+    values=[m["views"] for m in months]
+    stats=_interest_stats(values)
+    return {"keyword":kw,"available":True,"article":title,"article_url":article_url,
+            "months":months,"total_12mo":sum(values),"avg_monthly":round(sum(values)/len(values),1),
+            "latest_month":months[-1],"direction":stats["direction"] if stats else "flat",
+            "label":WIKIVIEWS_LABEL}
+
+class WikiViewsIn(BaseModel):
+    keyword: str
+
+@app.post("/api/wikiviews")
+async def wikiviews(body: WikiViewsIn):
+    kw=" ".join(body.keyword.strip().split())
+    if len(kw)<3: raise HTTPException(status_code=400, detail="Keyword must be at least 3 characters.")
+    if len(kw)>100: raise HTTPException(status_code=400, detail="Keyword is too long (max 100 characters).")
+    key=kw.lower(); now=time.time()
+    cached=_wikiviews_cache.get(key)
+    if cached and now-cached["at"]<WIKIVIEWS_CACHE_TTL: return cached["data"]
+    async with _new_client() as client:
+        data=await fetch_wikiviews(client, kw)
+    _wikiviews_cache[key]={"at":now,"data":data}
+    return data

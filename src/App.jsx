@@ -59,11 +59,22 @@ export default function App() {
   const [bulkLoading, setBulkLoading] = useState(false)
   const [bulkSortKey, setBulkSortKey] = useState('opportunity_score')
   const [bulkSortDir, setBulkSortDir] = useState(-1)
+  // v5 state
+  const [wiki, setWiki] = useState(null)
+  const [wikiLoading, setWikiLoading] = useState(false)
+  const [rankKw, setRankKw] = useState('')
+  const [rankDomain, setRankDomain] = useState(() => { try { return localStorage.getItem('kw-rank-domain') || '' } catch { return '' } })
+  const [rankData, setRankData] = useState(null)
+  const [rankLoading, setRankLoading] = useState(false)
+  const [gapUrl, setGapUrl] = useState('')
+  const [gapData, setGapData] = useState(null)
+  const [gapLoading, setGapLoading] = useState(false)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
   useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
   useEffect(() => { localStorage.setItem('kw-saved', JSON.stringify(saved)) }, [saved])
   useEffect(() => { try { localStorage.setItem('kw-country', country) } catch {} }, [country])
+  useEffect(() => { try { localStorage.setItem('kw-rank-domain', rankDomain) } catch {} }, [rankDomain])
 
   async function doResearch(s, ctry) {
     setError(''); setBrief(null); setSerp(null); setInterest(null); setSelected([])
@@ -137,6 +148,7 @@ export default function App() {
   }
 
   async function openSerp(kw) {
+    setWiki(null)
     setSerp({ keyword: kw, loading: true })
     try {
       const r = await fetch(`${API}/serp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw }) })
@@ -154,6 +166,42 @@ export default function App() {
       setInterest(d)
     } catch (err) { setInterest({ available: false, results: {}, keywords: selected }) }
     setInterestLoading(false)
+  }
+
+  async function loadWiki(kw) {
+    setWikiLoading(true); setWiki(null)
+    try {
+      const r = await fetch(`${API}/wikiviews`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Wikipedia lookup failed')
+      setWiki(d)
+    } catch (err) { setWiki({ available: false, reason: 'pageview data unavailable' }) }
+    setWikiLoading(false)
+  }
+
+  async function doRank(e) {
+    e.preventDefault(); setError('')
+    const kw = rankKw.trim(), dom = rankDomain.trim()
+    if (kw.length < 3) { setError('Keyword must be at least 3 characters.'); return }
+    if (!dom) { setError('Enter your domain, e.g. solobizaitools.blogspot.com'); return }
+    setRankLoading(true); setRankData(null)
+    try {
+      const r = await fetch(`${API}/rank`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw, domain: dom, country }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Rank check failed')
+      setRankData(d)
+    } catch (err) { setError(err.message || 'Rank check failed') }
+    setRankLoading(false)
+  }
+
+  async function doGap(e) {
+    e.preventDefault(); setError('')
+    if (gapUrl.trim().length < 4) { setError('Enter a competitor website URL.'); return }
+    setGapLoading(true); setGapData(null)
+    try {
+      const r = await fetch(`${API}/gap`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: gapUrl.trim() }) })
+      const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Content gap check failed')
+      setGapData(d)
+    } catch (err) { setError(err.message || 'Content gap check failed') }
+    setGapLoading(false)
   }
 
   async function doBulk() {
@@ -243,8 +291,10 @@ export default function App() {
         <div className="tabs" role="tablist">
           <button type="button" role="tab" aria-selected={mode === 'research'} className={mode === 'research' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('research')}>Research</button>
           <button type="button" role="tab" aria-selected={mode === 'bulk'} className={mode === 'bulk' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('bulk')}>Bulk analysis</button>
+          <button type="button" role="tab" aria-selected={mode === 'rank'} className={mode === 'rank' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('rank')}>Rank Check</button>
+          <button type="button" role="tab" aria-selected={mode === 'gap'} className={mode === 'gap' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('gap')}>Content Gap</button>
         </div>
-        {mode === 'research' ? (
+        {mode === 'research' && (
           <form onSubmit={research} className="searchBar">
             <input value={seed} onChange={e => setSeed(e.target.value)} placeholder="Seed keyword, e.g. ai tools for freelancers" aria-label="Seed keyword" />
             <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
@@ -253,7 +303,8 @@ export default function App() {
             <label className="deepToggle"><input type="checkbox" checked={deep} onChange={e => setDeep(e.target.checked)} /> Deep expansion (A–Z, slower)</label>
             <button type="submit" disabled={loading}>{loading ? 'Researching…' : 'Research'}</button>
           </form>
-        ) : (
+        )}
+        {mode === 'bulk' && (
           <div className="bulkBox">
             <textarea value={bulkText} onChange={e => setBulkText(e.target.value)} rows={7}
               placeholder={'One keyword per line (max 50), e.g.\nai tools for freelancers\nbest free crm software\nchatgpt vs claude'} aria-label="Bulk keywords" />
@@ -265,6 +316,22 @@ export default function App() {
               <button type="button" onClick={doBulk} disabled={bulkLoading}>{bulkLoading ? 'Analysing…' : 'Analyse keywords'}</button>
             </div>
           </div>
+        )}
+        {mode === 'rank' && (
+          <form onSubmit={doRank} className="searchBar">
+            <input value={rankKw} onChange={e => setRankKw(e.target.value)} placeholder="Keyword, e.g. best free ai tools" aria-label="Rank keyword" />
+            <input value={rankDomain} onChange={e => setRankDomain(e.target.value)} placeholder="Your domain, e.g. solobizaitools.blogspot.com" aria-label="Your domain" />
+            <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
+              {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+            </select>
+            <button type="submit" disabled={rankLoading}>{rankLoading ? 'Checking…' : 'Check rank'}</button>
+          </form>
+        )}
+        {mode === 'gap' && (
+          <form onSubmit={doGap} className="searchBar">
+            <input value={gapUrl} onChange={e => setGapUrl(e.target.value)} placeholder="Competitor website, e.g. https://example-blog.com" aria-label="Competitor website URL" />
+            <button type="submit" disabled={gapLoading}>{gapLoading ? 'Comparing…' : 'Find gaps'}</button>
+          </form>
         )}
       </section>
 
@@ -284,7 +351,7 @@ export default function App() {
 
       {mode === 'research' && !loading && !data && <section className="emptyState">
         <h2>Start with a seed keyword</h2>
-        <p>Type a topic like <em>ai tools for freelancers</em>, pick a country, and hit Research. You get hundreds of keyword ideas from six free autocomplete sources, with estimate scores, clusters, a live SERP check per keyword, and a blog brief for any row you click.</p>
+        <p>Type a topic like <em>ai tools for freelancers</em>, pick a country, and hit Research. You get hundreds of keyword ideas from seven free sources, with estimate scores, clusters, a live SERP check per keyword, and a blog brief for any row you click.</p>
       </section>}
 
       {mode === 'research' && data && <>
@@ -320,7 +387,7 @@ export default function App() {
             <option>All</option><option>seed</option><option>question</option><option>long-tail</option><option>commercial</option><option>comparison</option><option>core</option>
           </select>
           <select value={sourceFilter} onChange={e => setSourceFilter(e.target.value)} aria-label="Source filter">
-            <option>All</option><option>google</option><option>youtube</option><option>bing</option><option>duckduckgo</option><option>amazon</option><option>wikipedia</option>
+            <option>All</option><option>google</option><option>youtube</option><option>bing</option><option>duckduckgo</option><option>amazon</option><option>wikipedia</option><option>reddit</option>
           </select>
           <label>Min opportunity <input type="number" min="0" max="100" value={minOpp} onChange={e => setMinOpp(e.target.value)} /></label>
           <label><input type="checkbox" checked={groupByCluster} onChange={e => setGroupByCluster(e.target.checked)} /> Group by cluster</label>
@@ -356,6 +423,21 @@ export default function App() {
             </li>))}
           </ol>
           <p className="quietNote">{serp.data.note}</p>
+          <div className="wikiBox">
+            <button className="miniBtn" onClick={() => loadWiki(serp.keyword)} disabled={wikiLoading}>
+              {wikiLoading ? 'Loading Wikipedia views…' : 'Wiki views — real demand signal'}
+            </button>
+            {wiki && !wiki.available && <p className="quietNote">{wiki.reason === 'no matching article' ? 'No matching Wikipedia article for this keyword.' : 'Wikipedia pageview data is unavailable right now.'}</p>}
+            {wiki && wiki.available && <>
+              <div className="serpStats">
+                <div><strong>{Math.round(wiki.avg_monthly).toLocaleString()}</strong><span>Avg views / month</span></div>
+                <div><strong>{wiki.total_12mo.toLocaleString()}</strong><span>Total, last 12 months</span></div>
+                <div><strong>{wiki.latest_month.views.toLocaleString()}</strong><span>Latest month ({wiki.latest_month.month})</span></div>
+                <div><strong className={`dir-${wiki.direction}`}>{wiki.direction}</strong><span>Trend</span></div>
+              </div>
+              <p className="quietNote">Article: <a href={wiki.article_url} target="_blank" rel="noreferrer">{wiki.article}</a> · {wiki.label}.</p>
+            </>}
+          </div>
         </>}
       </section>}
 
@@ -412,6 +494,60 @@ export default function App() {
           </tbody></table></div>
       </>}
 
+      {mode === 'rank' && rankLoading && <div className="skeleton" aria-live="polite">
+        <p className="loading">Scanning up to 5 result pages for your domain…</p>
+        <div className="skelRow" /><div className="skelRow" /><div className="skelRow short" />
+      </div>}
+      {mode === 'rank' && !rankLoading && !rankData && <section className="emptyState">
+        <h2>Where do you rank?</h2>
+        <p>Enter a keyword and your domain. The tool scans the live top 50 Bing results and tells you your position — a point-in-time public signal, not a tracked ranking history.</p>
+      </section>}
+      {mode === 'rank' && rankData && <section className="drawer" aria-live="polite">
+        <div className="drawerHead"><h2>Rank: “{rankData.keyword}” — {rankData.domain}</h2></div>
+        {!rankData.available && <p className="quietNote">{rankData.reason || 'Live search results are unavailable right now.'}</p>}
+        {rankData.available && <>
+          {rankData.found ? <>
+            <p className="rankBig">#{rankData.position}</p>
+            <p className="quietNote">Page {rankData.page} · <a href={rankData.url} target="_blank" rel="noreferrer">{rankData.title}</a></p>
+          </> : <>
+            <p className="rankBig">Not in top {rankData.checked}</p>
+            <p className="quietNote">{rankData.domain} does not appear in the first {rankData.checked} results for this keyword right now (up to 50 are scanned when the search engine honours pagination).</p>
+          </>}
+          <h3 className="subHead">Page 1 right now</h3>
+          <ol className="serpList">{rankData.top10.map(r => (
+            <li key={r.position}><span className="serpPos">{r.position}</span>
+              <span className="serpMain"><a href={r.url} target="_blank" rel="noreferrer">{r.title}</a><span className="serpDomain">{r.domain}</span></span>
+            </li>))}
+          </ol>
+          <p className="quietNote">{rankData.note}</p>
+        </>}
+      </section>}
+
+      {mode === 'gap' && gapLoading && <div className="skeleton" aria-live="polite">
+        <p className="loading">Reading the competitor sitemap and comparing it with your blog — a few seconds…</p>
+        <div className="skelRow" /><div className="skelRow" /><div className="skelRow short" />
+      </div>}
+      {mode === 'gap' && !gapLoading && !gapData && <section className="emptyState">
+        <h2>What has a competitor covered that you haven't?</h2>
+        <p>Paste a competitor blog's URL. The tool reads its sitemap, derives the topic of every post, and lists the topics your own blog (SoloBiz AI Tools) has not covered yet.</p>
+      </section>}
+      {mode === 'gap' && gapData && <section aria-live="polite">
+        <div className="serpStats">
+          <div><strong>{gapData.competitor.posts_found}</strong><span>Competitor posts found</span></div>
+          <div><strong>{gapData.own_posts_count}</strong><span>Your published posts</span></div>
+          <div><strong>{gapData.gaps_total}</strong><span>Topics you haven't covered</span></div>
+        </div>
+        {gapData.competitor.sample.length > 0 && <p className="count">Competitor topics include: {gapData.competitor.sample.join(' · ')}</p>}
+        {gapData.gaps.length > 0 ? <div className="tableWrap"><table>
+          <thead><tr><th>Gap topic — covered by them, not by you</th><th>Competitor post</th></tr></thead>
+          <tbody>{gapData.gaps.map(g => (
+            <tr key={g.url}><td><span className="kwText">{g.topic}</span></td>
+              <td><a href={g.url} target="_blank" rel="noreferrer">View post ↗</a></td></tr>))}
+          </tbody></table></div>
+        : <p className="emptyNote">No gaps found — every competitor topic matches one of your posts.</p>}
+        <p className="quietNote">{gapData.note}</p>
+      </section>}
+
       {briefLoading && <p className="loading">Building brief…</p>}
       {brief && <section className="brief">
         <h2>Blog Brief: {brief.keyword}</h2>
@@ -427,8 +563,9 @@ export default function App() {
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
       <footer>
-        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · US daily trends via Google Trends RSS · live SERP checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the SoloBiz RSS feed.</p>
+        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · US daily trends via Google Trends RSS · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
         <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
+        <p className="disclaimer">Rank positions, content gaps and Wikipedia views are live public signals at check time — still not measured search volume/CPC.</p>
       </footer>
     </div>
   )

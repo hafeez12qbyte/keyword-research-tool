@@ -168,8 +168,9 @@ def test_v3_sources_include_duckduckgo(monkeypatch):
     monkeypatch.setattr(_m, "check_source", fake_check)
     r=client.get("/api/sources"); assert r.status_code==200
     names=[s["name"] for s in r.json()["sources"]]
-    # v4: amazon + wikipedia joined the original four (incl. duckduckgo).
-    assert names==["google","youtube","bing","duckduckgo","amazon","wikipedia"], names
+    # v4: amazon + wikipedia joined the original four (incl. duckduckgo);
+    # v5: reddit joined as the 7th source.
+    assert names==["google","youtube","bing","duckduckgo","amazon","wikipedia","reddit"], names
 
 def test_v3_deep_flag_and_queries(monkeypatch):
     assert len(_m.build_queries("ai tools", deep=True))>len(_m.build_queries("ai tools"))
@@ -182,7 +183,10 @@ def test_v3_deep_flag_and_queries(monkeypatch):
     monkeypatch.setattr(_m, "fetch_google", no_google)
     monkeypatch.setattr(_m, "fetch_bing", no_bing)
     monkeypatch.setattr(_m, "fetch_ddg", no_ddg)
-    monkeypatch.setattr(_m, "get_posts", no_posts)
+    monkeypatch.setattr(_m, "fetch_amazon", no_bing)
+    monkeypatch.setattr(_m, "fetch_wikipedia", no_ddg)
+    monkeypatch.setattr(_m, "fetch_reddit", no_ddg)
+    monkeypatch.setattr(_m, "get_inventory", no_posts)
     r=client.post("/api/research", json={"seed":"ai tools","deep":True})
     assert r.status_code==200 and r.json()["deep"] is True
     r2=client.post("/api/research", json={"seed":"ai tools"})
@@ -220,7 +224,10 @@ def test_v3_research_covered_by_mocked(monkeypatch):
     monkeypatch.setattr(_m, "fetch_google", fake_google)
     monkeypatch.setattr(_m, "fetch_bing", no_other)
     monkeypatch.setattr(_m, "fetch_ddg", no_other)
-    monkeypatch.setattr(_m, "get_posts", fake_posts)
+    monkeypatch.setattr(_m, "fetch_amazon", no_other)
+    monkeypatch.setattr(_m, "fetch_wikipedia", no_other)
+    monkeypatch.setattr(_m, "fetch_reddit", no_other)
+    monkeypatch.setattr(_m, "get_inventory", fake_posts)
     r=client.post("/api/research", json={"seed":"chatgpt"})
     assert r.status_code==200
     rows={x["keyword"]:x for x in r.json()["keywords"]}
@@ -231,7 +238,7 @@ def test_v3_research_covered_by_mocked(monkeypatch):
 
 def test_v3_brief_internal_links_mocked(monkeypatch):
     async def fake_posts(client): return list(SAMPLE_POSTS)
-    monkeypatch.setattr(_m, "get_posts", fake_posts)
+    monkeypatch.setattr(_m, "get_inventory", fake_posts)
     r=client.post("/api/brief", json={"keyword":"chatgpt vs claude vs gemini"})
     assert r.status_code==200; d=r.json()
     assert "internal_links" in d and len(d["internal_links"])>=1
@@ -305,7 +312,10 @@ def test_sec_rate_limit_429(monkeypatch):
     monkeypatch.setattr(_m, "fetch_google", no_google)
     monkeypatch.setattr(_m, "fetch_bing", no_other)
     monkeypatch.setattr(_m, "fetch_ddg", no_other)
-    monkeypatch.setattr(_m, "get_posts", no_posts)
+    monkeypatch.setattr(_m, "fetch_amazon", no_other)
+    monkeypatch.setattr(_m, "fetch_wikipedia", no_other)
+    monkeypatch.setattr(_m, "fetch_reddit", no_other)
+    monkeypatch.setattr(_m, "get_inventory", no_posts)
     _m._rl_hits.clear()
     hdr={"X-Forwarded-For":"203.0.113.99"}
     codes=[client.post("/api/research", json={"seed":"ai tools"}, headers=hdr).status_code for _ in range(12)]
@@ -633,7 +643,7 @@ def test_v4_bulk_caps_and_dedupe(monkeypatch):
         return [q+" ideas", "how "+q+" works"] if ds is None else []
     async def no_posts(client): return []
     monkeypatch.setattr(_m, "fetch_google", fake_google)
-    monkeypatch.setattr(_m, "get_posts", no_posts)
+    monkeypatch.setattr(_m, "get_inventory", no_posts)
     too_many=[f"keyword number {i}" for i in range(51)]
     assert client.post("/api/bulk", json={"keywords":too_many}).status_code in (400,422)
     assert client.post("/api/bulk", json={"keywords":[]}).status_code in (400,422)
@@ -658,8 +668,309 @@ def test_v4_research_country_echo(monkeypatch):
     monkeypatch.setattr(_m, "fetch_ddg", no_other)
     monkeypatch.setattr(_m, "fetch_amazon", no_amz)
     monkeypatch.setattr(_m, "fetch_wikipedia", no_wiki)
-    monkeypatch.setattr(_m, "get_posts", no_posts)
+    monkeypatch.setattr(_m, "fetch_reddit", no_wiki)
+    monkeypatch.setattr(_m, "get_inventory", no_posts)
     r=client.post("/api/research", json={"seed":"ai tools","country":"PK"})
     assert r.status_code==200 and r.json()["country"]=="PK"
     r2=client.post("/api/research", json={"seed":"ai tools","country":"ZZ"})
     assert r2.status_code==200 and r2.json()["country"]=="US"
+
+
+# ---------------- v5 tests (all network mocked) ----------------
+class _MapResp:
+    def __init__(self, code=200, text=""):
+        self.status_code=code; self.text=text; self.content=text.encode()
+class _BingPageClient:
+    # Serves a different mocked Bing page per first= offset.
+    def __init__(self, pages): self._pages=pages  # {first_int: html}
+    async def get(self, url, params=None, **kw):
+        first=int((params or {}).get("first","1"))
+        return _MapResp(200, self._pages.get(first,"<html><body></body></html>"))
+
+def _rank_pages(match_first=None, match_index=None, target="example.com"):
+    pages={}
+    for page in range(5):
+        first=page*10+1
+        pairs=[]
+        for i in range(10):
+            if match_first==first and match_index==i:
+                pairs.append((f"Target page {i}", f"https://{target}/post-{i}"))
+            else:
+                pairs.append((f"Result {first+i} about ai tools", f"https://site-{first+i}.example.org/ai-tools-{i}"))
+        pages[first]=_bing_fixture(pairs)
+    return pages
+
+def test_v5_domain_normalisation():
+    assert _m.normalize_domain("example.com")=="example.com"
+    assert _m.normalize_domain("https://www.Example.com/some/path?x=1")=="example.com"
+    assert _m.normalize_domain("www.example.co.uk")=="example.co.uk"
+    assert _m.normalize_domain("blog.example.com:8080/x")=="blog.example.com"
+    assert _m.normalize_domain("not a domain") is None
+    assert _m.normalize_domain("example") is None
+    assert _m.normalize_domain("") is None
+    assert _m.normalize_domain("http://127.0.0.1/x") is None  # no TLD -> not a domain
+
+def test_v5_rank_found_on_page3_and_subdomain():
+    # Match is the 3rd result (index 2) of page 3 -> absolute position 23.
+    pages=_rank_pages(match_first=21, match_index=2)
+    out=asyncio.run(_m.fetch_rank(_BingPageClient(pages), "ai tools", "example.com"))
+    assert out["available"] is True and out["found"] is True
+    assert out["position"]==23 and out["page"]==3
+    assert out["url"]=="https://example.com/post-2"
+    assert len(out["top10"])==10 and out["checked"]>=23
+    # Subdomain of the target also matches.
+    pages2=_rank_pages(match_first=1, match_index=0, target="blog.example.com")
+    out2=asyncio.run(_m.fetch_rank(_BingPageClient(pages2), "ai tools", "example.com"))
+    assert out2["found"] is True and out2["position"]==1
+
+def test_v5_rank_not_found_and_endpoint(monkeypatch):
+    pages=_rank_pages()  # no match anywhere in 5 pages
+    out=asyncio.run(_m.fetch_rank(_BingPageClient(pages), "ai tools", "example.com"))
+    assert out["available"] is True and out["found"] is False
+    assert out["position"] is None and out["checked"]==50
+    class _FailClient:
+        async def get(self, url, **kw): raise RuntimeError("blocked")
+    out2=asyncio.run(_m.fetch_rank(_FailClient(), "ai tools", "example.com"))
+    assert out2["available"] is False
+    async def fake_rank(client, kw, target, cfg=None):
+        return {"keyword":kw,"domain":target,"available":True,"found":True,"position":7,"page":1,
+                "url":"https://example.com/x","title":"X","checked":10,"top10":[],"note":"n"}
+    monkeypatch.setattr(_m, "fetch_rank", fake_rank)
+    _m._rank_cache.clear()
+    r=client.post("/api/rank", json={"keyword":"ai tools","domain":"https://www.example.com/blog"})
+    assert r.status_code==200 and r.json()["position"]==7
+    assert client.post("/api/rank", json={"keyword":"ai tools","domain":"not a domain"}).status_code in (400,422)
+    assert client.post("/api/rank", json={"keyword":"ab","domain":"example.com"}).status_code in (400,422)
+
+SITEMAP_INDEX="""<?xml version="1.0" encoding="UTF-8"?>
+<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sitemap><loc>https://comp.example.com/sitemap-1.xml</loc></sitemap>
+<sitemap><loc>https://comp.example.com/sitemap-2.xml</loc></sitemap>
+</sitemapindex>"""
+SITEMAP_CHILD1="""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://comp.example.com/2026/12/chatgpt-vs-claude-vs-gemini.html</loc></url>
+<url><loc>https://comp.example.com/2026/12/best-pizza-oven-for-home-bakers.html</loc></url>
+<url><loc>https://comp.example.com/tag/ai/</loc></url>
+<url><loc>https://comp.example.com/</loc></url>
+</urlset>"""
+SITEMAP_CHILD2="""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://comp.example.com/2026/11/ai-meal-planner-guide.html</loc></url>
+<url><loc>https://comp.example.com/p/about.html</loc></url>
+<url><loc>https://comp.example.com/logo.png</loc></url>
+</urlset>"""
+
+def test_v5_sitemap_parse_and_topic_derivation():
+    urls, children=_m.parse_sitemap(SITEMAP_INDEX)
+    assert urls==[] and len(children)==2
+    urls2, children2=_m.parse_sitemap(SITEMAP_CHILD1)
+    assert len(urls2)==4 and children2==[]
+    assert _m.topic_from_url("https://comp.example.com/2026/12/best-pizza-oven-for-home-bakers.html")=="best pizza oven for home bakers"
+    assert _m.topic_from_url("https://x.com/blog/my_post-name")=="my post name"
+    assert _m.topic_from_url("https://x.com/")==""
+    assert _m.is_post_url("https://comp.example.com/2026/12/post.html") is True
+    assert _m.is_post_url("https://comp.example.com/tag/ai/") is False
+    assert _m.is_post_url("https://comp.example.com/page/2/") is False
+    assert _m.is_post_url("https://comp.example.com/") is False
+    assert _m.is_post_url("https://comp.example.com/p/about.html") is False
+    assert _m.is_post_url("https://comp.example.com/logo.png") is False
+    xxe="<?xml version='1.0'?><!DOCTYPE x [<!ENTITY e SYSTEM 'file:///etc/passwd'>]><urlset></urlset>"
+    assert _m.parse_sitemap(xxe)==([],[])
+
+def test_v5_gap_endpoint_mocked(monkeypatch):
+    pages={"https://comp.example.com/sitemap.xml":SITEMAP_INDEX,
+           "https://comp.example.com/sitemap-1.xml":SITEMAP_CHILD1,
+           "https://comp.example.com/sitemap-2.xml":SITEMAP_CHILD2}
+    async def fake_guarded(client, url, **kw):
+        if url in pages: return pages[url]
+        raise ValueError("not found")
+    async def fake_inventory(client): return list(SAMPLE_POSTS)
+    async def public_ok(url): return _m.urlparse(url)
+    monkeypatch.setattr(_m, "_fetch_guarded", fake_guarded)
+    monkeypatch.setattr(_m, "_assert_public_url", public_ok)
+    monkeypatch.setattr(_m, "get_inventory", fake_inventory)
+    _m._gap_cache.clear(); _m._rl_hits.clear()
+    r=client.post("/api/gap", json={"url":"https://comp.example.com"})
+    assert r.status_code==200, r.text
+    d=r.json()
+    # 7 sitemap URLs -> 3 post-like (tag/, homepage, /p/ page and logo.png skipped)
+    assert d["competitor"]["posts_found"]==3, d["competitor"]
+    assert d["own_posts_count"]==len(SAMPLE_POSTS)
+    topics={g["topic"] for g in d["gaps"]}
+    # 'chatgpt vs claude vs gemini' is covered by the own blog -> NOT a gap.
+    assert "chatgpt vs claude vs gemini" not in topics
+    assert topics=={"best pizza oven for home bakers","ai meal planner guide"}, topics
+    # multi-word topics sort first
+    assert d["gaps"][0]["topic"]=="best pizza oven for home bakers"
+    assert d["gaps_total"]==2
+
+def test_v5_ssrf_ip_literals_and_localhost():
+    # IP literals (private AND public) and localhost are rejected before any fetch.
+    _m._rl_hits.clear()
+    for bad in ["http://127.0.0.1/sitemap.xml","http://192.168.1.1/","http://8.8.8.8/sitemap.xml",
+                "http://localhost/sitemap.xml","https://10.0.0.5/","ftp://example.com/sitemap.xml"]:
+        r=client.post("/api/gap", json={"url":bad})
+        assert r.status_code==400, (bad, r.status_code, r.text)
+        assert "traceback" not in r.text.lower()
+
+def test_v5_ssrf_private_dns_resolution(monkeypatch):
+    # A public-looking domain whose DNS resolves to a private address is rejected.
+    _m._rl_hits.clear()
+    async def fake_ips(host, port): return ["10.0.0.5"]
+    monkeypatch.setattr(_m, "_host_ips", fake_ips)
+    r=client.post("/api/gap", json={"url":"https://evil.example.com/sitemap.xml"})
+    assert r.status_code==400 and "not allowed" in r.json()["detail"]
+    # Mixed answers: ANY private address in the set rejects the URL.
+    async def mixed_ips(host, port): return ["93.184.216.34","172.16.0.9"]
+    monkeypatch.setattr(_m, "_host_ips", mixed_ips)
+    r2=client.post("/api/gap", json={"url":"https://mixed.example.com/"})
+    assert r2.status_code==400
+
+class _StreamResp:
+    def __init__(self, code=200, headers=None, chunks=()):
+        self.status_code=code; self.headers=headers or {}; self._chunks=chunks
+    async def aiter_bytes(self):
+        for c in self._chunks: yield c
+class _StreamCM:
+    def __init__(self, resp): self._resp=resp
+    async def __aenter__(self): return self._resp
+    async def __aexit__(self, *a): return False
+class _RedirectClient:
+    def __init__(self, routes): self._routes=routes  # {url: _StreamResp}
+    def stream(self, method, url, **kw): return _StreamCM(self._routes[url])
+
+def test_v5_ssrf_redirect_to_private_blocked(monkeypatch):
+    async def public_ips(host, port): return ["93.184.216.34"]
+    monkeypatch.setattr(_m, "_host_ips", public_ips)
+    routes={"https://good.example.com/sitemap.xml": _StreamResp(302, {"location":"http://127.0.0.1/admin"})}
+    # The redirect target is an IP literal -> re-validation on the hop blocks it.
+    try:
+        asyncio.run(_m._fetch_guarded(_RedirectClient(routes), "https://good.example.com/sitemap.xml"))
+        raise AssertionError("redirect to private host was not blocked")
+    except ValueError as e:
+        assert "not allowed" in str(e) or "IP addresses" in str(e)
+    # A public->public redirect IS followed and the body returned.
+    routes2={"https://good.example.com/sitemap.xml": _StreamResp(301, {"location":"https://cdn.example.com/sm.xml"}),
+             "https://cdn.example.com/sm.xml": _StreamResp(200, {"content-type":"application/xml"}, [b"<urlset/>"])}
+    out=asyncio.run(_m._fetch_guarded(_RedirectClient(routes2), "https://good.example.com/sitemap.xml"))
+    assert out=="<urlset/>"
+    # Non-XML content types are refused.
+    routes3={"https://good.example.com/sitemap.xml": _StreamResp(200, {"content-type":"application/octet-stream"}, [b"zz"])}
+    try:
+        asyncio.run(_m._fetch_guarded(_RedirectClient(routes3), "https://good.example.com/sitemap.xml"))
+        raise AssertionError("binary content was not blocked")
+    except ValueError:
+        pass
+
+BLOGGER_SITEMAP="""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+<url><loc>https://solobizaitools.blogspot.com/2026/12/chatgpt-vs-claude-vs-gemini.html</loc></url>
+<url><loc>https://solobizaitools.blogspot.com/2026/11/an-older-post-about-crm-tools.html</loc></url>
+</urlset>"""
+
+def test_v5_inventory_merge_rss_title_wins(monkeypatch):
+    async def fake_rss(client): return list(SAMPLE_POSTS)
+    async def fake_fetch_one_factory(): pass
+    class _SMClient:
+        async def get(self, url, **kw):
+            if url==_m.SOLOBIZ_SITEMAP_URL: return _MapResp(200, BLOGGER_SITEMAP)
+            return _MapResp(404, "")
+    monkeypatch.setattr(_m, "get_posts", fake_rss)
+    _m._inventory_cache.update({"at":0.0,"data":[]})
+    inv=asyncio.run(_m.get_inventory(_SMClient()))
+    by_url={p["url"]:p["title"] for p in inv}
+    # RSS title wins for the URL present in both sources...
+    assert by_url[SAMPLE_POSTS[0]["url"]]==SAMPLE_POSTS[0]["title"]
+    # ...and the older sitemap-only post joins with a slug-derived title.
+    assert by_url["https://solobizaitools.blogspot.com/2026/11/an-older-post-about-crm-tools.html"]=="an older post about crm tools"
+    # The known regression still flags through the merged inventory.
+    hit=_m.covered_for("chatgpt vs claude vs gemini", inv)
+    assert hit is not None and hit["url"]==SAMPLE_POSTS[0]["url"]
+    _m._inventory_cache.update({"at":0.0,"data":[]})
+
+def test_v5_inventory_failsoft_to_rss(monkeypatch):
+    async def fake_rss(client): return list(SAMPLE_POSTS)
+    class _DeadClient:
+        async def get(self, url, **kw): raise RuntimeError("network down")
+    monkeypatch.setattr(_m, "get_posts", fake_rss)
+    _m._inventory_cache.update({"at":0.0,"data":[]})
+    inv=asyncio.run(_m.get_inventory(_DeadClient()))
+    assert inv==list(SAMPLE_POSTS)
+    _m._inventory_cache.update({"at":0.0,"data":[]})
+
+WIKI_METRICS={"items":[
+    {"article":"Artificial_intelligence","timestamp":"2025010100","views":100},
+    {"article":"Artificial_intelligence","timestamp":"2025020100","views":200},
+    {"article":"Artificial_intelligence","timestamp":"2025030100","views":300},
+    {"article":"Artificial_intelligence","timestamp":"2025040100","views":400},
+    {"article":"Artificial_intelligence","timestamp":"2025050100","views":500},
+    {"article":"Artificial_intelligence","timestamp":"2025060100","views":600},
+    {"article":"Artificial_intelligence","timestamp":"2025070100","views":700},
+    {"article":"Artificial_intelligence","timestamp":"2025080100","views":800},
+    {"article":"Artificial_intelligence","timestamp":"2025090100","views":900},
+    {"article":"Artificial_intelligence","timestamp":"2025100100","views":1000},
+    {"article":"Artificial_intelligence","timestamp":"2025110100","views":1100},
+    {"article":"Artificial_intelligence","timestamp":"2025120100","views":1200},
+]}
+
+def test_v5_wikiviews_match_rules():
+    assert _m.wiki_title_matches("artificial intelligence","Artificial intelligence") is True
+    assert _m.wiki_title_matches("artificial intelligence","Artificial intelligence in healthcare") is True
+    assert _m.wiki_title_matches("intelligence","Artificial intelligence") is True
+    assert _m.wiki_title_matches("ai tools","Artificial intelligence") is False
+    assert _m.wiki_title_matches("quantum computing","Banana bread") is False
+    months=_m.parse_pageviews(WIKI_METRICS)
+    assert len(months)==12 and months[0]=={"month":"2025-01","views":100} and months[-1]["views"]==1200
+
+def test_v5_wikiviews_fetch_mocked():
+    class _WikiClient:
+        async def get(self, url, **kw):
+            if (kw.get("params") or {}).get("action")=="opensearch":
+                return _Resp(200, ["artificial intelligence", ["Artificial intelligence"], [], ["https://en.wikipedia.org/wiki/Artificial_intelligence"]])
+            if "wikimedia.org" in url:
+                return _Resp(200, WIKI_METRICS)
+            return _Resp(404, None)
+    out=asyncio.run(_m.fetch_wikiviews(_WikiClient(), "artificial intelligence"))
+    assert out["available"] is True and out["article"]=="Artificial intelligence"
+    assert out["total_12mo"]==7800 and out["avg_monthly"]==650.0
+    assert out["latest_month"]=={"month":"2025-12","views":1200}
+    assert out["direction"]=="rising"
+    assert "not search volume" in out["label"]
+    class _NoMatchClient:
+        async def get(self, url, **kw):
+            return _Resp(200, ["zzzz", ["Banana bread"], [], ["https://en.wikipedia.org/wiki/Banana_bread"]])
+    out2=asyncio.run(_m.fetch_wikiviews(_NoMatchClient(), "quantum computing tools"))
+    assert out2["available"] is False and out2["reason"]=="no matching article"
+
+def test_v5_wikiviews_endpoint(monkeypatch):
+    async def fake_wv(client, kw):
+        return {"keyword":kw,"available":True,"article":"AI","article_url":"https://en.wikipedia.org/wiki/AI",
+                "months":[],"total_12mo":10,"avg_monthly":1.0,"latest_month":{"month":"2026-11","views":2},
+                "direction":"flat","label":_m.WIKIVIEWS_LABEL}
+    monkeypatch.setattr(_m, "fetch_wikiviews", fake_wv)
+    _m._wikiviews_cache.clear()
+    r=client.post("/api/wikiviews", json={"keyword":"artificial intelligence"})
+    assert r.status_code==200 and r.json()["available"] is True
+    assert client.post("/api/wikiviews", json={"keyword":"ab"}).status_code in (400,422)
+    assert client.post("/api/wikiviews", json={"keyword":"a"*101}).status_code in (400,422)
+
+REDDIT_PAYLOAD={"data":{"children":[
+    {"data":{"title":"What AI tools do you actually use every day?"}},
+    {"data":{"title":"I tested 10 ai tools for freelancers so you don't have to"}},
+    {"data":{"title":"ab"}},
+    {"data":{"title":"x"*200}},
+    {"data":{"title":42}},
+    {"data":{}},
+]}}
+
+def test_v5_reddit_parser_and_failsoft():
+    titles=_m.parse_reddit(REDDIT_PAYLOAD)
+    assert titles==["What AI tools do you actually use every day?","I tested 10 ai tools for freelancers so you don't have to"]
+    assert _m.parse_reddit(None)==[] and _m.parse_reddit({})==[]
+    ok=_StubClient(_Resp(200, REDDIT_PAYLOAD))
+    assert asyncio.run(_m.fetch_reddit(ok, "ai tools"))==titles
+    blocked=_StubClient(_Resp(403, None))
+    assert asyncio.run(_m.fetch_reddit(blocked, "ai tools"))==[]
+    ratelimited=_StubClient(_Resp(429, None))
+    assert asyncio.run(_m.fetch_reddit(ratelimited, "ai tools"))==[]
