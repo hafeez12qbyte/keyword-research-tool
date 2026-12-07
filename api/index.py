@@ -31,6 +31,12 @@ v5.3 addition (2026-12-07):
 v5.4 additions (2026-12-07):
  - POST /api/topictrend: completes the Topic Trends idea whose news half shipped in v5.1. For the SAME topic as Topic News: (a) the Wikipedia demand trend — monthly views of the strongly-matching article (SAME wiki_title_matches rule as /api/wikiviews) over the last 12 COMPLETE months. The Wikimedia window necessarily includes the in-progress month as a partial item (verified live: 2026-12 showed ~30k views on Dec 7), so it is filtered OUT of the series here — unlike /api/wikiviews, which keeps it as its labelled latest month. (b) related_searches: top ~10 ideas from the existing Google Suggest expansion of the topic (bare topic + how/what/best/why prefixes + guide/tips/examples/tutorial suffixes via fetch_google; deduped, topic itself excluded). 20/min rate limit, 1h cache, fail soft: no strong article match -> available:false with the related list still returned.
  - POST /api/serp gains "related_searches" + "people_also_ask", extracted ONLY from blocks the fetched engine page actually rendered (Bing li.b_rs / rqna-b_paa containers; DuckDuckGo .related-searches). LIVE EVIDENCE (2026-12-07, this fetcher): the HTML Bing serves the app contains NEITHER block — across 'ai tools', 'best laptops' and the question query 'how to make coffee' the only <li> classes are b_algo/b_msg/b_pag, #b_context and the Explore-More rail arrive EMPTY, and the "Related searches"/"People also ask" strings exist only in the search box's JS localisation config; html.duckduckgo.com answers 202 with a challenge page (no results at all). So both fields are normally [] from this client and the UI hides empty sections — the extractors exist so genuinely-rendered blocks (other egress regions) are used, and NOTHING is ever synthesised or passed off as PAA that the page did not contain.
+Complete security review (2026-12-07, closing pass — full re-audit of headers/CORS/rate limits/validation/SSRF/XSS/secrets/dependencies, live + local probes; see the README security section for the evidence table). Three fixes shipped:
+ - The 16 KB body cap was enforced from the Content-Length header alone, so a chunked-transfer body bypassed it (chunked 20 KB -> 200). abuse_guard now measures the actual body whenever no trustworthy Content-Length is present (Starlette replays the cached body to the endpoint; verified chunked-oversize -> 413, chunked-normal -> 200).
+ - /api/gap returned competitor sitemap post URLs unvalidated: a hostile sitemap could plant javascript:/data:/vbscript: or protocol-relative "post" URLs that the UI renders as hrefs. get_competitor_posts now returns only http(s) URLs with a host (the _safe_post treatment).
+ - Wikipedia article URLs (wikiviews/topictrend article_url, rendered as hrefs) are now validated in fetch_wikipedia_candidates: https on en.wikipedia.org only.
+ - /api/sources (7-way live upstream fan-out per call, previously unthrottled) joins RL_LIMITS at 30/min.
+Everything else re-verified clean: live headers exact on page + API, no ACAO on the API even for an evil Origin (OPTIONS -> 405), the full SSRF battery (incl. decimal/hex/octal IP forms, caught by the DNS check) rejected pre-fetch, forced-error 500 is the generic shape, pip-audit clean for every application package (12 advisories, all in the local venv's own pip installer — not an app dependency), no secrets in repo or live bundle, no dangerouslySetInnerHTML in the frontend source.
 """
 import asyncio, base64, datetime, html as html_lib, ipaddress, json, os, re, socket, ssl, time
 import xml.etree.ElementTree as ET
@@ -52,7 +58,7 @@ app = FastAPI(title="Keyword Research API", version="5.1.0")
 # Serverless caveat: on Vercel each function instance keeps its own counters, so
 # this is best-effort throttling per instance, not a global quota (see README).
 RL_WINDOW=60.0
-RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20,"/api/topicnews":20,"/api/topictrend":20}  # requests per window per IP
+RL_LIMITS={"/api/research":10,"/api/brief":20,"/api/serp":20,"/api/interest":20,"/api/bulk":6,"/api/rank":10,"/api/gap":6,"/api/wikiviews":20,"/api/topicnews":20,"/api/topictrend":20,"/api/sources":30}  # requests per window per IP; /api/sources joined in the complete security review (2026-12-07): each call fans out to 7 live upstream checks, so it is throttled like the other fan-out routes
 MAX_BODY_BYTES=16384
 _rl_hits={}
 def _client_ip(request):
@@ -71,9 +77,26 @@ def _rate_ok(ip, path):
 @app.middleware("http")
 async def abuse_guard(request: Request, call_next):
     if request.url.path in RL_LIMITS:
-        clen=request.headers.get("content-length")
-        if clen and clen.isdigit() and int(clen)>MAX_BODY_BYTES:
-            return JSONResponse(status_code=413, content={"detail":"Request body too large."})
+        if request.method in ("POST","PUT","PATCH"):
+            clen=request.headers.get("content-length")
+            if clen and clen.isdigit() and int(clen)>MAX_BODY_BYTES:
+                return JSONResponse(status_code=413, content={"detail":"Request body too large."})
+            if not (clen and clen.isdigit()):
+                # No trustworthy Content-Length — chunked transfer encoding
+                # or a missing/garbled header. The header check alone was
+                # bypassable (complete security review, 2026-12-07: a
+                # chunked 20 KB body previously passed with a 200), so
+                # measure the ACTUAL body. Starlette's middleware wrapper
+                # caches a body read via request.body() and replays it to
+                # the endpoint, so downstream JSON parsing is unaffected;
+                # on the hosted deployment the platform's own request-size
+                # ceiling bounds what can arrive here at all.
+                try:
+                    body=await request.body()
+                except Exception:
+                    return JSONResponse(status_code=400, content={"detail":"Request body could not be read."})
+                if len(body)>MAX_BODY_BYTES:
+                    return JSONResponse(status_code=413, content={"detail":"Request body too large."})
         if not _rate_ok(_client_ip(request), request.url.path):
             return JSONResponse(status_code=429, content={"detail":"Too many requests — please wait a minute and try again."})
     return await call_next(request)
@@ -1378,6 +1401,16 @@ async def get_competitor_posts(client, start_url):
         if u in seen: continue
         seen.add(u)
         if not is_post_url(u): continue
+        # Sitemap content is attacker-controlled and the URL is rendered as
+        # an href by the frontend, so a post is only ever returned when its
+        # URL is a real http(s) URL with a host — javascript:/data:/
+        # vbscript: entries and protocol-relative URLs are dropped HERE, in
+        # the backend, the same treatment _safe_post gives feed URLs.
+        # (Complete security review, 2026-12-07: a hostile sitemap could
+        # previously plant a javascript: "post" link in the gap table.)
+        try: parsed_u=urlparse(u)
+        except Exception: continue
+        if parsed_u.scheme not in ("http","https") or not parsed_u.hostname: continue
         topic=topic_from_url(u)
         if topic: posts.append({"topic":topic,"url":u})
     if posts: _gap_cache[start_url]={"at":now,"data":posts}
@@ -1443,7 +1476,19 @@ async def fetch_wikipedia_candidates(client, q):
         return []
     if not (isinstance(data,list) and len(data)>3 and isinstance(data[1],list) and isinstance(data[3],list)):
         return []
-    return [(t,u) for t,u in zip(data[1],data[3]) if isinstance(t,str) and isinstance(u,str)]
+    # The article URL is rendered as an href by the frontend, so it is held
+    # to the same standard as every other upstream URL in this codebase:
+    # https on the real en.wikipedia.org host only — anything else in the
+    # opensearch payload is dropped here, never returned. (Complete
+    # security review, 2026-12-07.)
+    out=[]
+    for t,u in zip(data[1],data[3]):
+        if not (isinstance(t,str) and isinstance(u,str)): continue
+        try: pu=urlparse(u)
+        except Exception: continue
+        if pu.scheme!="https" or (pu.hostname or "")!="en.wikipedia.org": continue
+        out.append((t,u))
+    return out
 
 def _wiki_norm(text):
     return " ".join(re.findall(r"[a-z0-9]+", str(text).lower().replace("_"," ")))

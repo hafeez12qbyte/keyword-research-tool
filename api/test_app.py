@@ -1278,3 +1278,78 @@ def test_v54_serp_endpoint_fields(monkeypatch):
     r=client.post("/api/serp", json={"keyword":"ai tools"})
     assert r.status_code==200 and r.json()["related_searches"]==[] and r.json()["people_also_ask"]==[]
     _m._serp_cache.clear()
+
+# ---------------- complete security review (2026-12-07) ----------------
+import json as _json
+
+def test_sec_review_chunked_body_cap():
+    # A chunked-transfer body carries no Content-Length, so the original
+    # header-only 413 check was bypassable (verified pre-fix: a chunked
+    # 20 KB body got a 200). The cap must measure the actual body — and a
+    # small chunked body must still reach the endpoint intact (Starlette
+    # replays the middleware-cached body downstream).
+    _m._rl_hits.clear()
+    big=_json.dumps({"keyword":"ai tools","pad":"x"*20000}).encode()
+    def gen():
+        for i in range(0,len(big),1000): yield big[i:i+1000]
+    r=client.post("/api/brief", content=gen(), headers={"Content-Type":"application/json"})
+    assert r.status_code==413, r.status_code
+    small=_json.dumps({"keyword":"ai tools"}).encode()
+    def gen2():
+        yield small
+    r2=client.post("/api/brief", content=gen2(), headers={"Content-Type":"application/json"})
+    assert r2.status_code==200 and r2.json()["keyword"]=="ai tools", r2.status_code
+    _m._rl_hits.clear()
+
+def test_sec_review_gap_post_url_schemes(monkeypatch):
+    # A hostile competitor sitemap must not be able to plant non-http(s)
+    # "post" URLs (javascript:/data:/vbscript:, protocol-relative) — the
+    # frontend renders gap URLs as hrefs.
+    hostile="""<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://comp.example.com/good-post</loc></url>
+  <url><loc>http://comp.example.com/plain-http-post</loc></url>
+  <url><loc>javascript:alert(document.domain)</loc></url>
+  <url><loc>data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==</loc></url>
+  <url><loc>vbscript:msgbox(1)</loc></url>
+  <url><loc>//protocol-relative.example/sneaky-post</loc></url>
+</urlset>"""
+    async def fake_guarded(client_, url, **kw): return hostile
+    async def fake_inventory(client_): return []
+    async def public_ok(url): return _m.urlparse(url)
+    monkeypatch.setattr(_m, "_fetch_guarded", fake_guarded)
+    monkeypatch.setattr(_m, "_assert_public_url", public_ok)
+    monkeypatch.setattr(_m, "get_inventory", fake_inventory)
+    _m._gap_cache.clear(); _m._rl_hits.clear()
+    r=client.post("/api/gap", json={"url":"https://comp.example.com"})
+    assert r.status_code==200, r.text
+    urls={g["url"] for g in r.json()["gaps"]}
+    assert urls=={"https://comp.example.com/good-post","http://comp.example.com/plain-http-post"}, urls
+    _m._rl_hits.clear()
+
+def test_sec_review_wiki_candidate_url_validation():
+    # The opensearch article URL is rendered as an href downstream; only
+    # https://en.wikipedia.org URLs may survive fetch_wikipedia_candidates.
+    class FakeResp:
+        status_code=200
+        def json(self):
+            return ["chatgpt",
+                    ["ChatGPT","ChatGPT (poisoned)"],
+                    ["d","d"],
+                    ["https://en.wikipedia.org/wiki/ChatGPT","javascript:alert(1)"]]
+    class FakeClient:
+        async def get(self, url, **kw): return FakeResp()
+    cands=asyncio.run(_m.fetch_wikipedia_candidates(FakeClient(), "chatgpt"))
+    assert cands==[("ChatGPT","https://en.wikipedia.org/wiki/ChatGPT")], cands
+
+def test_sec_review_sources_rate_limit(monkeypatch):
+    # /api/sources fans out to 7 live upstream checks per call; it joined
+    # the rate-limit map in the complete security review (30/min per IP).
+    async def fake_check(client_, name): return True
+    monkeypatch.setattr(_m, "check_source", fake_check)
+    _m._rl_hits.clear()
+    hdr={"X-Forwarded-For":"198.51.100.23"}
+    codes=[client.get("/api/sources", headers=hdr).status_code for _ in range(32)]
+    assert codes[:30]==[200]*30, codes
+    assert codes[30]==429 and codes[31]==429, codes
+    _m._rl_hits.clear()
