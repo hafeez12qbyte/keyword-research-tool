@@ -23,6 +23,7 @@ v5 additions (2026-12-07):
  - POST /api/rank: rank checker. Bing SERP pages 1-5 (first= pagination, ~top 50, stop early when found) scanned for the target domain (exact host or any subdomain). 10/min rate limit, 10-min cache. Fail soft when Bing blocks.
  - POST /api/gap: competitor content-gap (lite). Fetches a competitor's sitemap behind a strict SSRF guard stack (see _assert_public_url: http/https only, no IP-literal hosts, DNS resolution checked — ANY private/loopback/link-local/reserved address rejects the URL, re-validated on every redirect, max 3 redirects, ports 80/443 only, 2 MB per file, XML/text content types only). Topics are derived from URL slugs; a topic is a gap when the existing covered-matcher finds no matching own post. 6/min rate limit. This is the ONLY endpoint that fetches a user-supplied URL, and only through that guard stack (the v3 note "no user-supplied URL is ever fetched" applied to v1-v4; v5 supersedes it for this endpoint only). Known residual: DNS is re-resolved by the HTTP client at connect time, so a hostile DNS could in theory rebind between check and connect (TOCTOU) — accepted and documented in the README; the response is only ever parsed as a sitemap, never rendered.
  - POST /api/wikiviews: REAL Wikipedia demand signal — monthly pageviews of the matching English Wikipedia article from the official Wikimedia REST API, last 12 complete months. Labelled everywhere "Wikipedia article views — a demand signal, not search volume". 20/min rate limit, 6h cache, fail soft.
+v5.2 fix (2026-12-07): /api/gap latency — a cold sequential crawl (sitemap index -> children one by one -> own-inventory loads) could cross the hosting function limit on slow WordPress sites, and the browser then showed the raw TypeError "Failed to fetch". _walk_sitemap now fetches each BFS level concurrently via asyncio.gather over the SAME fetch_one (for gap, the guarded _fetch_guarded — every SSRF check, incl. per-hop DNS revalidation, still runs per URL exactly as before; caps unchanged: 10 files / 2000 URLs / 2 MB), the gap endpoint overlaps the competitor crawl with the own-inventory load, and the per-fetch gap timeout dropped 10s -> 6s. Frontend: network-level failures now surface one human message ("The request didn't finish — ...") instead of the raw err.message; server JSON error text still passes through.
 v5.1 addition (2026-12-07):
  - POST /api/topicnews: latest headlines for an ARBITRARY topic (the news half of the Topic Trends idea; the Wikipedia-trend and related-searches halves were explicitly left out), shown at the top of the Trending view. Primary source Google News RSS search, fallback Bing News RSS (whose item links are http://www.bing.com/news/apiclick.aspx redirectors — the real publisher URL is unwrapped from the url= parameter before validation, the same treatment as _bing_real_url for SERP redirectors). The topic is ONLY ever a query parameter sent to these two fixed hosts — no user-supplied URL is fetched, so no SSRF guard stack is needed here (that remains unique to /api/gap). Links are validated before anything is returned: Google items must be https on news.google.com exactly; Bing items must be https after unwrapping. Parsed with the same defensive _parse_xml (size cap + DOCTYPE/ENTITY rejection). 20/min rate limit, 15-min cache of successful results, fail soft: both engines failing yields HTTP 200 {"available": false, "engine": null}. Headlines are a freshness signal for the topic — not search volume, not a ranking.
 """
@@ -342,23 +343,33 @@ def parse_sitemap(xml_text):
 async def _walk_sitemap(fetch_one, start_url, max_files=10, max_urls=2000):
     # fetch_one(url) -> xml text, raising ValueError on failure. A failure on
     # the FIRST file propagates; failures on child sitemaps are skipped.
+    # Each BFS level is fetched CONCURRENTLY (asyncio.gather over the same
+    # fetch_one, so every per-URL guard inside fetch_one still runs exactly
+    # as before — this only removes the serial round trips between sibling
+    # sitemaps). The max_files / max_urls caps and the first-file rule are
+    # unchanged; gather preserves per-level order, so results stay stable.
     queue=[start_url]; seen=set(); urls=[]; files=0; first=True
     while queue and files<max_files and len(urls)<max_urls:
-        current=queue.pop(0)
-        if current in seen: continue
-        seen.add(current); files+=1
-        try:
-            text=await fetch_one(current)
-        except ValueError:
-            if first: raise
-            continue
-        first=False
-        found, children=parse_sitemap(text)
-        for u in found:
-            if len(urls)>=max_urls: break
-            urls.append(u)
-        for c in children:
-            if c not in seen: queue.append(c)
+        batch=[]
+        while queue and files+len(batch)<max_files:
+            current=queue.pop(0)
+            if current in seen: continue
+            seen.add(current); batch.append(current)
+        if not batch: break
+        files+=len(batch)
+        results=await asyncio.gather(*(fetch_one(u) for u in batch), return_exceptions=True)
+        for text in results:
+            if isinstance(text, ValueError):
+                if first: raise text
+                continue
+            if isinstance(text, BaseException): raise text
+            first=False
+            found, children=parse_sitemap(text)
+            for u in found:
+                if len(urls)>=max_urls: break
+                urls.append(u)
+            for c in children:
+                if c not in seen: queue.append(c)
     return urls
 
 # Post-like URL filter — skip rules (documented): the homepage itself,
@@ -1188,7 +1199,7 @@ async def rank(body: RankIn):
 #     private / loopback / link-local / reserved / multicast address rejects
 #   - redirects are followed manually (max 3) and the target is re-validated
 #     (including a fresh DNS check) on every hop
-#   - per-file size cap 2 MB (streamed, aborts mid-download), 10 s timeouts
+#   - per-file size cap 2 MB (streamed, aborts mid-download), 6 s timeouts
 #   - content type must be XML or text
 #   - the XML itself goes through the DOCTYPE/ENTITY-rejecting parser
 # Residual (documented in README): DNS is checked, then the HTTP client
@@ -1196,6 +1207,7 @@ async def rank(body: RankIn):
 # between the two (TOCTOU). Accepted because the response is only parsed as
 # a sitemap and never rendered or executed.
 GAP_CACHE_TTL=1800.0
+GAP_FETCH_TIMEOUT=6.0
 GAP_MAX_BYTES=2_000_000
 GAP_MAX_FILES=10
 GAP_MAX_URLS=2000
@@ -1269,7 +1281,7 @@ async def get_competitor_posts(client, start_url):
     cached=_gap_cache.get(start_url)
     if cached and now-cached["at"]<GAP_CACHE_TTL: return cached["data"]
     async def fetch_one(u):
-        return await _fetch_guarded(client, u)
+        return await _fetch_guarded(client, u, timeout=GAP_FETCH_TIMEOUT)
     urls=await _walk_sitemap(fetch_one, start_url, max_files=GAP_MAX_FILES, max_urls=GAP_MAX_URLS)
     posts=[]; seen=set()
     for u in urls:
@@ -1304,11 +1316,17 @@ async def gap(body: GapIn):
     limit=body.limit if isinstance(body.limit,int) else 200
     limit=max(1, min(500, limit))
     async with _new_client() as client:
-        try:
-            comp_posts=await get_competitor_posts(client, start_url)
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        own=await get_inventory(client)
+        # The competitor crawl and the own-inventory load are independent —
+        # run them concurrently instead of paying both latencies in series.
+        comp_res, own_res = await asyncio.gather(
+            get_competitor_posts(client, start_url),
+            get_inventory(client),
+            return_exceptions=True)
+        if isinstance(comp_res, ValueError):
+            raise HTTPException(status_code=400, detail=str(comp_res))
+        if isinstance(comp_res, BaseException): raise comp_res
+        comp_posts=comp_res
+        own=[] if isinstance(own_res, BaseException) else own_res
     gaps=[p for p in comp_posts if covered_for(p["topic"], own) is None]
     gaps.sort(key=lambda p:(-len(p["topic"].split()), p["topic"]))
     return {"competitor":{"url":raw,"posts_found":len(comp_posts),"sample":[p["topic"] for p in comp_posts[:10]]},

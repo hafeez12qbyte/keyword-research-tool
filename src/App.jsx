@@ -32,6 +32,16 @@ function relTime(iso) {
   return new Date(then).toLocaleDateString()
 }
 
+// Error text for the views: a network-level failure (the browser's raw
+// TypeError 'Failed to fetch', an aborted request, a dropped connection)
+// gets one clear human message; server JSON errors (thrown as plain Errors
+// carrying the API's detail text) pass through unchanged.
+const NETWORK_ERROR_TEXT = "The request didn't finish — the site may be slow or the connection dropped. Please try again."
+function errText(err, fallback) {
+  if (err instanceof TypeError || (err && err.name === 'AbortError') || (err && /failed to fetch|networkerror|load failed/i.test(err.message || ''))) return NETWORK_ERROR_TEXT
+  return (err && err.message) || fallback
+}
+
 // Sidebar nav icons: tiny inline SVGs, one consistent stroke style, currentColor
 // so each icon tints with its nav item's state (muted / hover / amber active).
 const NAV_ICONS = {
@@ -154,7 +164,7 @@ export default function App() {
       const d = await r.json()
       if (!r.ok) throw new Error(d.detail || 'Search failed')
       setData(d)
-    } catch (err) { setError(err.message || 'Search failed — is the backend running?') }
+    } catch (err) { setError(errText(err, 'Search failed — is the backend running?')) }
     setLoading(false)
   }
 
@@ -212,7 +222,7 @@ export default function App() {
       const r = await fetch(`${API}/brief`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw, related_questions: qs }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Brief failed')
       setBrief(d)
-    } catch (err) { setError(err.message) }
+    } catch (err) { setError(errText(err, 'Brief failed')) }
     setBriefLoading(false)
   }
 
@@ -257,7 +267,7 @@ export default function App() {
       const r = await fetch(`${API}/rank`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keyword: kw, domain: dom, country }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Rank check failed')
       setRankData(d)
-    } catch (err) { setError(err.message || 'Rank check failed') }
+    } catch (err) { setError(errText(err, 'Rank check failed')) }
     setRankLoading(false)
   }
 
@@ -269,7 +279,7 @@ export default function App() {
       const r = await fetch(`${API}/gap`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url: gapUrl.trim() }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Content gap check failed')
       setGapData(d)
-    } catch (err) { setError(err.message || 'Content gap check failed') }
+    } catch (err) { setError(errText(err, 'Content gap check failed')) }
     setGapLoading(false)
   }
 
@@ -282,7 +292,7 @@ export default function App() {
       const r = await fetch(`${API}/topicnews`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: t, country }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'News lookup failed')
       setNewsData(d)
-    } catch (err) { setError(err.message || 'News lookup failed') }
+    } catch (err) { setError(errText(err, 'News lookup failed')) }
     setNewsLoading(false)
   }
 
@@ -295,7 +305,7 @@ export default function App() {
       const r = await fetch(`${API}/bulk`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ keywords: kws, country }) })
       const d = await r.json(); if (!r.ok) throw new Error(d.detail || 'Bulk analysis failed')
       setBulkData(d)
-    } catch (err) { setError(err.message || 'Bulk analysis failed') }
+    } catch (err) { setError(errText(err, 'Bulk analysis failed')) }
     setBulkLoading(false)
   }
 
