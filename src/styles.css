@@ -1,5 +1,8 @@
 :root{color-scheme:dark;--indigo:#1e1b4b;--amber:#fbbf24;--violet:#8b5cf6;--electric:#6366f1;--bg:#0b0926;--card:#161233;--card2:#1a1542;--field:#12102f;--text:#eceaff;--muted:#a5a3c7;--border:rgba(255,255,255,.08);--line:rgba(255,255,255,.10);--shadow:0 2px 12px rgba(2,0,16,.45);--font-sans:'Manrope Variable',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;--font-display:'Space Grotesk Variable','Manrope Variable',system-ui,sans-serif}
-*{box-sizing:border-box} body{margin:0;font-family:var(--font-sans);background:var(--bg);color:var(--text)}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent} body{margin:0;font-family:var(--font-sans);background:var(--bg);color:var(--text)}
+img,svg{max-width:100%}
+.sheetClose{display:none}
+.kwCards{display:none}
 input,select,textarea{font-family:inherit}
 input::placeholder,textarea::placeholder{color:#8a87b8}
 ::selection{background:rgba(251,191,36,.35);color:#fff}
@@ -168,10 +171,11 @@ footer{color:var(--muted);font-size:.85rem;margin-top:28px}
 footer .disclaimer{font-weight:600;color:var(--text)}
 /* --- responsive: sidebar collapses to a top block with horizontal nav --- */
 @media (max-width:920px){
-  .shell{grid-template-columns:1fr}
-  .sidenav{position:static;height:auto;padding:14px 12px 12px}
-  .sideNav{flex-direction:row;overflow-x:auto;gap:6px;padding-bottom:4px}
-  .navItem{width:auto;white-space:nowrap;box-shadow:none;border:1px solid rgba(255,255,255,.18)}
+  .shell{display:flex;flex-direction:column}
+  .sidenav{position:sticky;top:0;z-index:50;height:auto;padding:12px;gap:8px}
+  .sideNav{flex-direction:row;overflow-x:auto;gap:6px;padding-bottom:4px;scrollbar-width:none}
+  .sideNav::-webkit-scrollbar{display:none}
+  .navItem{width:auto;white-space:nowrap;min-height:44px;box-shadow:none;border:1px solid rgba(255,255,255,.18)}
   .navItem.active{box-shadow:none;border-color:var(--amber)}
   .navLabel{display:none}
   .brandTag{display:none}
@@ -189,6 +193,65 @@ footer .disclaimer{font-weight:600;color:var(--text)}
   .drawer{padding:14px}
   .oppCards{grid-template-columns:1fr}
 }
-@media (max-width:400px){
+@media (max-width:340px){
   .metricGrid{grid-template-columns:1fr}
+}
+/* --- phones (<=640px): 16px form fonts (no iOS focus zoom), >=44px tap targets,
+       card-rendered results instead of the wide tables, full-screen sheets --- */
+@media (max-width:640px){
+  /* toolbars & forms */
+  .searchBar input,.searchBar select,.newsForm input,.newsForm select,.bulkBox textarea,.filters input,.filters select{font-size:16px}
+  .searchBar input,.newsForm input{min-height:48px}
+  .searchBar button,.newsForm button,.bulkControls button{min-height:48px}
+  .countrySel{min-height:48px}
+  .deepToggle{min-height:44px;font-size:.95rem}
+  .deepToggle input{width:20px;height:20px}
+  /* filters: full-width search, two-up selects, chunky toggle rows */
+  .filters{gap:8px}
+  .filters input:not([type=checkbox]):not([type=number]){flex:1 1 100%;min-height:44px}
+  .filters select{flex:1 1 42%;min-height:44px}
+  .filters label{display:flex;align-items:center;gap:8px;min-height:44px;flex:1 1 42%}
+  .filters input[type=checkbox]{width:20px;height:20px;flex:none}
+  .filters input[type=number]{width:76px;height:44px;flex:none}
+  .filters button{flex:1 1 45%;min-height:48px}
+  .trend{min-height:44px;display:inline-flex;align-items:center}
+  /* top opportunities cards */
+  .oppKw{min-height:44px;display:flex;align-items:center}
+  .oppActions .miniBtn,.oppActions .saveBtn{flex:1;min-height:44px}
+  .covered{padding:5px 10px}
+  /* results: cards replace the 1063px-wide tables */
+  .kwTableWrap,.bulkTableWrap{display:none}
+  .kwCards{display:flex;flex-direction:column;gap:10px;margin-bottom:16px}
+  .kwCard{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px}
+  .kwCardHead{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .kwCardCluster{margin-left:auto;color:var(--muted);font-size:.78rem;text-align:right}
+  .kwCardKwRow{display:flex;align-items:flex-start;gap:8px;margin-top:10px}
+  .kwCardKw{font-size:1.02rem;line-height:1.35;overflow-wrap:anywhere;flex:1;min-width:0;text-align:left}
+  .kwCardKwText{font-size:1.02rem;line-height:1.35;overflow-wrap:anywhere;flex:1;min-width:0}
+  .kwCardKwRow .covered{margin-left:0;flex:none;margin-top:2px}
+  .kwMetrics{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px;margin-top:12px}
+  .kwMetric>span{display:block;font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);font-weight:600;margin-bottom:3px}
+  .kwMetric .barWrap{display:flex;width:100%}
+  .kwMetric .bar{flex:1;width:auto}
+  .kwMetricVal{font-size:1rem;color:#fff}
+  .kwSources{color:var(--muted);font-size:.8rem;margin:10px 0 0;overflow-wrap:anywhere}
+  .kwCardFoot{display:flex;align-items:center;gap:10px;margin-top:12px;border-top:1px solid var(--border);padding-top:12px}
+  .kwSel{display:flex;align-items:center;gap:8px;min-height:44px;font-size:.9rem;color:var(--muted);cursor:pointer}
+  .kwSel input{width:22px;height:22px;flex:none;accent-color:var(--amber)}
+  .kwActions{display:flex;gap:8px;margin-left:auto}
+  .kwActions .miniBtn,.kwActions .saveBtn{min-height:44px;padding:10px 16px;font-size:.9rem}
+  /* gap table: two columns fit the screen, no sideways scroll */
+  .gapTableWrap table{min-width:0}
+  /* drawers (SERP / interest / rank) and the brief become full-screen sheets */
+  .drawer,.brief{position:fixed;inset:0;z-index:80;overflow-y:auto;overscroll-behavior:contain;border-radius:0;box-shadow:none;margin:0;padding:0 16px calc(24px + env(safe-area-inset-bottom))}
+  .drawerHead{position:sticky;top:0;background:var(--card);padding:14px 0 10px;z-index:2}
+  .drawerHead .miniBtn{min-height:44px;padding:10px 16px;display:inline-flex;align-items:center}
+  .sheetClose{display:inline-flex;align-items:center;min-height:44px;padding:10px 16px}
+  .serpList li{padding:12px 0}
+  .serpMain a{line-height:1.45}
+  .serpDomain{overflow-wrap:anywhere}
+  /* topic news list */
+  .newsList li{padding:12px 0}
+  .newsList a{font-size:1rem;overflow-wrap:anywhere}
+  .newsMeta{margin-top:3px}
 }

@@ -271,7 +271,7 @@ export default function App() {
   }, [rows])
 
   const table = (list) => (
-    <div className="tableWrap"><table>
+    <div className="tableWrap kwTableWrap"><table>
       <thead><tr>
         <th className="selCol" title="Select up to 5 keywords to compare Google Trends interest">✓</th>
         <th onClick={() => toggleSort('keyword')}>Keyword ↕</th><th>Source</th><th>Type</th><th>Intent</th>
@@ -296,6 +296,38 @@ export default function App() {
           </td>
         </tr>))}
       </tbody></table></div>
+  )
+
+  // Mobile (<=640px) card rendering of the same rows — same data, same handlers;
+  // CSS hides the wide table and shows these cards instead (and vice versa on desktop).
+  const cards = (list) => (
+    <div className="kwCards">{list.map(r => (
+      <article key={r.keyword} className="kwCard">
+        <div className="kwCardHead">
+          <span className="pill pillType">{r.type}</span>
+          <span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span>
+          <span className="kwCardCluster">{r.cluster}</span>
+        </div>
+        <div className="kwCardKwRow">
+          <button className="kw kwCardKw" onClick={() => makeBrief(r.keyword)}>{r.keyword}</button>
+          {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+        </div>
+        <div className="kwMetrics">
+          <div className="kwMetric"><span>Opportunity</span><Bar value={r.opportunity_score} tone="barOpp" /></div>
+          <div className="kwMetric"><span>Difficulty (est.)</span><Bar value={r.difficulty} tone="barDiff" /></div>
+          <div className="kwMetric"><span>Relevance</span><strong className="kwMetricVal">{r.relevance_score}</strong></div>
+          <div className="kwMetric"><span>Words</span><strong className="kwMetricVal">{r.word_count}</strong></div>
+        </div>
+        <p className="kwSources">Sources: {r.sources.join(', ')}</p>
+        <div className="kwCardFoot">
+          <label className="kwSel"><input type="checkbox" checked={selected.includes(r.keyword)} onChange={() => toggleSelect(r.keyword)} aria-label={`Select ${r.keyword} for interest comparison`} /> Compare</label>
+          <div className="kwActions">
+            <button className="miniBtn" onClick={() => openSerp(r.keyword)} title="Live top-10 SERP analysis">SERP</button>
+            <button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button>
+          </div>
+        </div>
+      </article>))}
+    </div>
   )
 
   const liveCount = sources.filter(s => s.live).length
@@ -467,7 +499,7 @@ export default function App() {
           </button>
         </section>
         <p className="count">Showing {rows.length} of {data.stats.total} keywords. Click a keyword for a blog brief · tick up to 5 to compare Trends interest · SERP = live top-10 check.</p>
-        {groupByCluster ? grouped.map(([c, list]) => <div key={c}><h2 className="clusterTitle">{c} ({list.length})</h2>{table(list)}</div>) : table(rows)}
+        {groupByCluster ? grouped.map(([c, list]) => <div key={c}><h2 className="clusterTitle">{c} ({list.length})</h2>{table(list)}{cards(list)}</div>) : <>{table(rows)}{cards(rows)}</>}
         {rows.length === 0 && <p className="emptyNote">No keywords match these filters — loosen the filters or lower the minimum opportunity.</p>}
       </>}
 
@@ -539,7 +571,7 @@ export default function App() {
       {mode === 'bulk' && bulkData && <>
         <p className="count">Analysed {bulkData.stats.total} keywords ({bulkData.country}). Scores are estimates computed against each keyword itself — no volume/CPC.</p>
         <section className="filters"><button onClick={exportBulkCsv} type="button">Export bulk CSV ({bulkRows.length})</button></section>
-        <div className="tableWrap"><table>
+        <div className="tableWrap bulkTableWrap"><table>
           <thead><tr>
             <th onClick={() => toggleBulkSort('keyword')}>Keyword ↕</th>
             <th className="num" onClick={() => toggleBulkSort('variant_count')}>Variants ↕</th>
@@ -561,6 +593,27 @@ export default function App() {
               <td className="num">{r.relevance_score}</td><td>{r.cluster}</td>
             </tr>))}
           </tbody></table></div>
+        <div className="kwCards bulkCards">{bulkRows.map(r => (
+          <article key={r.keyword} className="kwCard">
+            <div className="kwCardHead">
+              <span className="pill pillType">{r.type}</span>
+              <span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span>
+              <span className="kwCardCluster">{r.cluster}</span>
+            </div>
+            <div className="kwCardKwRow">
+              <span className="kwText kwCardKwText">{r.keyword}</span>
+              {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}
+            </div>
+            <div className="kwMetrics">
+              <div className="kwMetric"><span>Opportunity</span><Bar value={r.opportunity_score} tone="barOpp" /></div>
+              <div className="kwMetric"><span>Difficulty (est.)</span><Bar value={r.difficulty} tone="barDiff" /></div>
+              <div className="kwMetric"><span>Variants</span><strong className="kwMetricVal">{r.variant_count}</strong></div>
+              <div className="kwMetric"><span>Questions</span><strong className="kwMetricVal">{r.question_count}</strong></div>
+              <div className="kwMetric"><span>Relevance</span><strong className="kwMetricVal">{r.relevance_score}</strong></div>
+              <div className="kwMetric"><span>Words</span><strong className="kwMetricVal">{r.word_count}</strong></div>
+            </div>
+          </article>))}
+        </div>
       </>}
 
       {mode === 'rank' && rankLoading && <div className="skeleton" aria-live="polite">
@@ -572,7 +625,7 @@ export default function App() {
         <p>Enter a keyword and your domain. The tool scans the live top 50 Bing results and tells you your position — a point-in-time public signal, not a tracked ranking history.</p>
       </section>}
       {mode === 'rank' && rankData && <section className="drawer" aria-live="polite">
-        <div className="drawerHead"><h2>Rank: “{rankData.keyword}” — {rankData.domain}</h2></div>
+        <div className="drawerHead"><h2>Rank: “{rankData.keyword}” — {rankData.domain}</h2><button className="miniBtn sheetClose" onClick={() => setRankData(null)}>Close ✕</button></div>
         {!rankData.available && <p className="quietNote">{rankData.reason || 'Live search results are unavailable right now.'}</p>}
         {rankData.available && <>
           {rankData.found ? <>
@@ -607,7 +660,7 @@ export default function App() {
           <div><strong>{gapData.gaps_total}</strong><span>Topics you haven't covered</span></div>
         </div>
         {gapData.competitor.sample.length > 0 && <p className="count">Competitor topics include: {gapData.competitor.sample.join(' · ')}</p>}
-        {gapData.gaps.length > 0 ? <div className="tableWrap"><table>
+        {gapData.gaps.length > 0 ? <div className="tableWrap gapTableWrap"><table>
           <thead><tr><th>Gap topic — covered by them, not by you</th><th>Competitor post</th></tr></thead>
           <tbody>{gapData.gaps.map(g => (
             <tr key={g.url}><td><span className="kwText">{g.topic}</span></td>
@@ -619,7 +672,7 @@ export default function App() {
 
       {briefLoading && <p className="loading">Building brief…</p>}
       {brief && <section className="brief">
-        <h2>Blog Brief: {brief.keyword}</h2>
+        <div className="drawerHead"><h2>Blog Brief: {brief.keyword}</h2><button className="miniBtn sheetClose" onClick={() => setBrief(null)}>Close ✕</button></div>
         <h3>Title options</h3><ul>{brief.titles.map(t => <li key={t}>{t}</li>)}</ul>
         <h3>Meta description ({brief.meta_description.length} chars)</h3><p>{brief.meta_description}</p>
         <h3>H1</h3><p>{brief.h1}</p>
