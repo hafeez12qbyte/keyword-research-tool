@@ -5,6 +5,8 @@ const COUNTRIES = [
   ['US', 'United States'], ['GB', 'United Kingdom'], ['PK', 'Pakistan'], ['IN', 'India'],
   ['AE', 'UAE'], ['CA', 'Canada'], ['AU', 'Australia'],
 ]
+// Place names for the daily-trends heading/note ("Trending in the US today").
+const TREND_PLACES = { US: 'the US', GB: 'the UK', PK: 'Pakistan', IN: 'India', AE: 'the UAE', CA: 'Canada', AU: 'Australia' }
 
 function Sparkline({ values }) {
   if (!values || values.length < 2) return null
@@ -74,6 +76,9 @@ export default function App() {
   const [deep, setDeep] = useState(false)
   const [country, setCountry] = useState(() => { try { return localStorage.getItem('kw-country') || 'US' } catch { return 'US' } })
   const [trends, setTrends] = useState([])
+  // Daily-trends country: independent of the research country, not persisted.
+  const [trendsGeo, setTrendsGeo] = useState('US')
+  const [trendsLoading, setTrendsLoading] = useState(true)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [data, setData] = useState(null)
@@ -122,7 +127,15 @@ export default function App() {
   const sidenavRef = useRef(null)
 
   useEffect(() => { fetch(`${API}/sources`).then(r => r.json()).then(d => setSources(d.sources || [])).catch(() => {}) }, [])
-  useEffect(() => { fetch(`${API}/trends`).then(r => r.json()).then(d => setTrends(d.trends || [])).catch(() => {}) }, [])
+  useEffect(() => {
+    let live = true
+    setTrendsLoading(true)
+    fetch(`${API}/trends?geo=${trendsGeo}`)
+      .then(r => r.json())
+      .then(d => { if (live) { setTrends(d.trends || []); setTrendsLoading(false) } })
+      .catch(() => { if (live) { setTrends([]); setTrendsLoading(false) } })
+    return () => { live = false }
+  }, [trendsGeo])
   useEffect(() => { localStorage.setItem('kw-saved', JSON.stringify(saved)) }, [saved])
   useEffect(() => { try { localStorage.setItem('kw-country', country) } catch {} }, [country])
   useEffect(() => { try { localStorage.setItem('kw-rank-domain', rankDomain) } catch {} }, [rankDomain])
@@ -402,7 +415,7 @@ export default function App() {
           <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7" /><line x1="4" y1="12" x2="20" y2="12" /><line x1="4" y1="17" x2="20" y2="17" /></svg>
         </button>
         <div className="mobileBrand">
-          <div className="brandMark" aria-hidden="true">KR</div>
+          <img className="brandMark" src="/logo.svg" alt="Keyword Research" />
           <span className="mobileBrandName">Keyword Research</span>
         </div>
         <span className={sources.length && liveCount < sources.length ? 'liveDot partial' : 'liveDot'} role="img" aria-label={sources.length ? `${liveCount} of ${sources.length} sources live` : 'Sources status loading'} title={sources.length ? `${liveCount}/${sources.length} sources live` : 'Sources status loading'}><i aria-hidden="true" /><span>{sources.length ? `${liveCount}/${sources.length}` : '…'}</span></span>
@@ -412,7 +425,7 @@ export default function App() {
           <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
         </button>
         <div className="brand">
-          <div className="brandMark" aria-hidden="true">KR</div>
+          <img className="brandMark" src="/logo.svg" alt="Keyword Research" />
           <div className="brandText">
             <p className="brandName">Keyword Research</p>
             <p className="brandSub">SoloBiz AI Tools</p>
@@ -506,14 +519,19 @@ export default function App() {
         </>}
       </section>}
 
-      {(mode === 'research' || mode === 'trending') && trends.length > 0 && <section className="trends">
-        <h2>Trending in the US today</h2>
-        <div className="trendList">{trends.map(t => (
+      {(mode === 'research' || mode === 'trending') && (trends.length > 0 || mode === 'trending') && <section className="trends">
+        <div className="trendsHead">
+          <h2>Trending in {TREND_PLACES[trendsGeo]} today</h2>
+          <select value={trendsGeo} onChange={e => setTrendsGeo(e.target.value)} aria-label="Trending country" className="countrySel trendsSel">
+            {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+          </select>
+        </div>
+        {trends.length > 0 ? <div className="trendList">{trends.map(t => (
           <button key={t.title} type="button" className="trend" onClick={() => trendClick(t)}>{t.title}{t.approx_traffic && <span> · {t.approx_traffic} searches</span>}</button>
         ))}</div>
+        : trendsLoading ? <p className="quietNote">Loading today's trends…</p>
+        : <p className="quietNote">No daily trends available for {TREND_PLACES[trendsGeo]} right now.</p>}
       </section>}
-
-      {mode === 'trending' && trends.length === 0 && <p className="quietNote">Trending topics are unavailable right now — try the Research view instead.</p>}
 
       {error && <div className="error" role="alert">{error}</div>}
 
@@ -760,7 +778,7 @@ export default function App() {
         <h3>Internal linking</h3><p>{brief.internal_link_note}</p>
       </section>}
       <footer>
-        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · US daily trends via Google Trends RSS · topic news via Google News RSS (Bing News fallback) · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
+        <p>Data: Google / YouTube / Bing / DuckDuckGo / Amazon / Wikipedia autocomplete (free) · Reddit post titles · daily trends by country via Google Trends RSS · topic news via Google News RSS (Bing News fallback) · live SERP &amp; rank checks via Bing/DuckDuckGo result pages · Trends interest via Google Trends · coverage &amp; internal links from the full SoloBiz sitemap + RSS feed · content gaps from competitor sitemaps · Wikipedia article views from the Wikimedia REST API.</p>
         <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
         <p className="disclaimer">Rank positions, content gaps and Wikipedia views are live public signals at check time — still not measured search volume/CPC.</p>
       </footer>

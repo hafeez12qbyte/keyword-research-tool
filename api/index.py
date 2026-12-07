@@ -26,6 +26,8 @@ v5 additions (2026-12-07):
 v5.2 fix (2026-12-07): /api/gap latency — a cold sequential crawl (sitemap index -> children one by one -> own-inventory loads) could cross the hosting function limit on slow WordPress sites, and the browser then showed the raw TypeError "Failed to fetch". _walk_sitemap now fetches each BFS level concurrently via asyncio.gather over the SAME fetch_one (for gap, the guarded _fetch_guarded — every SSRF check, incl. per-hop DNS revalidation, still runs per URL exactly as before; caps unchanged: 10 files / 2000 URLs / 2 MB), the gap endpoint overlaps the competitor crawl with the own-inventory load, and the per-fetch gap timeout dropped 10s -> 6s. Frontend: network-level failures now surface one human message ("The request didn't finish — ...") instead of the raw err.message; server JSON error text still passes through.
 v5.1 addition (2026-12-07):
  - POST /api/topicnews: latest headlines for an ARBITRARY topic (the news half of the Topic Trends idea; the Wikipedia-trend and related-searches halves were explicitly left out), shown at the top of the Trending view. Primary source Google News RSS search, fallback Bing News RSS (whose item links are http://www.bing.com/news/apiclick.aspx redirectors — the real publisher URL is unwrapped from the url= parameter before validation, the same treatment as _bing_real_url for SERP redirectors). The topic is ONLY ever a query parameter sent to these two fixed hosts — no user-supplied URL is fetched, so no SSRF guard stack is needed here (that remains unique to /api/gap). Links are validated before anything is returned: Google items must be https on news.google.com exactly; Bing items must be https after unwrapping. Parsed with the same defensive _parse_xml (size cap + DOCTYPE/ENTITY rejection). 20/min rate limit, 15-min cache of successful results, fail soft: both engines failing yields HTTP 200 {"available": false, "engine": null}. Headlines are a freshness signal for the topic — not search volume, not a ranking.
+v5.3 addition (2026-12-07):
+ - GET /api/trends takes an optional ?geo= in the SAME country set as research (US GB PK IN AE CA AU; default US; unknown -> 400). The 30-min trends cache is now PER GEO. Response keeps {"trends": [...]} and adds "geo" + "available" (the fail-soft style of the other endpoints): upstream failure or an empty feed yields 200 {"trends": [], "available": false} — never a 500. No rate-limit change (the route had none).
 """
 import asyncio, base64, datetime, html as html_lib, ipaddress, json, os, re, socket, ssl, time
 import xml.etree.ElementTree as ET
@@ -233,14 +235,16 @@ async def check_source(client,name):
     except Exception:
         return False
 
-# --- v3: Google Trends daily RSS (US) + SoloBiz published-posts RSS. Both are
+# --- v3: Google Trends daily RSS + SoloBiz published-posts RSS. Both are
 # parsed defensively, cached in memory for 30 minutes, and NEVER raise: a feed
 # failure yields an empty list (trends panel hides; covered/internal-links off).
+# v5.3: the daily RSS is fetched per country (?geo=, same set as research) and
+# the trends cache is keyed by geo so countries never share entries.
 HT_NS="{https://trends.google.com/trending/rss}"
 TRENDS_RSS_URL="https://trends.google.com/trending/rss"
 SOLOBIZ_FEED_URL="https://solobizaitools.blogspot.com/feeds/posts/default"
 CACHE_TTL=1800.0
-_trends_cache={"at":0.0,"data":[]}
+_trends_cache={}  # geo -> {"at": float, "data": list}
 _posts_cache={"at":0.0,"data":[]}
 
 MAX_FEED_BYTES=1_000_000
@@ -267,17 +271,21 @@ def parse_trends(xml_text, limit=20):
         if len(out)>=limit: break
     return out
 
-async def get_trends(client):
+async def get_trends(client, geo="US"):
+    # Per-geo cache (v5.3): a fresh entry for THIS geo short-circuits; any
+    # upstream failure falls back to this geo's last good data (or []), never
+    # to another country's trends and never raises.
     now=time.time()
-    if _trends_cache["data"] and now-_trends_cache["at"]<CACHE_TTL: return _trends_cache["data"]
+    entry=_trends_cache.get(geo) or {"at":0.0,"data":[]}
+    if entry["data"] and now-entry["at"]<CACHE_TTL: return entry["data"]
     try:
-        r=await client.get(TRENDS_RSS_URL,params={"geo":"US"},headers=UA,timeout=TIMEOUT)
-        if r.status_code!=200 or len(r.content)>MAX_FEED_BYTES: return _trends_cache["data"]
+        r=await client.get(TRENDS_RSS_URL,params={"geo":geo},headers=UA,timeout=TIMEOUT)
+        if r.status_code!=200 or len(r.content)>MAX_FEED_BYTES: return entry["data"]
         data=parse_trends(r.text)
     except Exception:
-        return _trends_cache["data"]
-    if data: _trends_cache.update({"at":now,"data":data})
-    return _trends_cache["data"]
+        return entry["data"]
+    if data: _trends_cache[geo]={"at":now,"data":data}
+    return data if data else entry["data"]
 
 FEED_ALLOWED_HOST="solobizaitools.blogspot.com"
 def _safe_post(title, link):
@@ -641,10 +649,17 @@ async def sources():
     ]}
 
 @app.get("/api/trends")
-async def trends():
+async def trends(geo: str = "US"):
+    # v5.3: ?geo= selects the country (same allowed set as research); default
+    # US keeps the old no-param behaviour. Unknown geo is a client error.
+    code=str(geo or "US").upper()
+    if code not in COUNTRIES:
+        raise HTTPException(status_code=400, detail=f"Unknown country '{geo}'. Use one of: {', '.join(COUNTRIES)}.")
     async with _new_client() as client:
-        data=await get_trends(client)
-    return {"trends":data}
+        data=await get_trends(client, COUNTRIES[code]["trends_geo"])
+    # Fail soft, the app-wide style: an upstream failure or empty feed is a
+    # 200 with an empty list and available:false — never a 500.
+    return {"trends":data,"geo":code,"available":bool(data)}
 
 @app.post("/api/research")
 async def research(body: ResearchIn):

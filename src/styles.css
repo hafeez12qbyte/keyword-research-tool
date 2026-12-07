@@ -30,7 +30,7 @@ td.num,th.num,.metricCard strong,.serpStats strong,.rankBig,.barVal,.sideFootCou
 /* --- sidebar --- */
 .sidenav{background:linear-gradient(180deg,var(--indigo) 0%,#120e33 100%);color:#eceaff;padding:18px 14px;display:flex;flex-direction:column;gap:12px;position:sticky;top:0;height:100vh;overflow-y:auto;border-right:1px solid rgba(255,255,255,.06)}
 .brand{display:flex;gap:10px;align-items:center}
-.brandMark{width:38px;height:38px;border-radius:9px;background:linear-gradient(135deg,var(--electric),var(--violet));color:#fff;font-weight:800;font-size:.85rem;display:flex;align-items:center;justify-content:center;flex:none;box-shadow:0 4px 16px -4px rgba(139,92,246,.65)}
+.brandMark{width:38px;height:38px;border-radius:9px;display:block;flex:none;box-shadow:0 4px 16px -4px rgba(2,0,16,.7)}
 .brandName{margin:0;font-weight:700;font-size:1.02rem;color:#fff;line-height:1.2}
 .brandSub{margin:2px 0 0;font-size:.75rem;color:#b9b5e6}
 .brandTag{margin:0;font-size:.82rem;color:#c9c6ee;line-height:1.45}
@@ -71,6 +71,9 @@ td.num,th.num,.metricCard strong,.serpStats strong,.rankBig,.barVal,.sideFootCou
 /* --- trends --- */
 .trends{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);padding:14px 16px;margin-bottom:14px}
 .trends h2{color:var(--text);font-size:1.05rem;margin:0 0 10px}
+.trendsHead{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.trendsHead h2{margin:0}
+.trendsSel{flex:none}
 .trendList{display:flex;flex-wrap:wrap;gap:8px}
 .trend{background:rgba(99,102,241,.20);color:#d9d5ff;border:1px solid rgba(139,92,246,.25);padding:7px 12px;font-size:.88rem;border-radius:999px;max-width:100%;overflow-wrap:anywhere;text-align:left}
 .trend span{color:var(--muted)}
@@ -224,6 +227,7 @@ footer .disclaimer{font-weight:600;color:var(--text)}
   .searchBar input,.newsForm input{min-height:48px}
   .searchBar button,.newsForm button,.bulkControls button{min-height:48px}
   .countrySel{min-height:48px}
+  .trendsSel{font-size:16px}
   .deepToggle{min-height:44px;font-size:.95rem}
   .deepToggle input{width:20px;height:20px}
   /* filters: full-width search, two-up selects, chunky toggle rows */

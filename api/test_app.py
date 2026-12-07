@@ -199,10 +199,74 @@ def test_v3_trends_parse():
     assert _m.parse_trends("not xml at all")==[]
 
 def test_v3_trends_endpoint_mocked(monkeypatch):
-    async def fake_trends(client): return _m.parse_trends(SAMPLE_TRENDS_RSS)
+    async def fake_trends(client, geo="US"): return _m.parse_trends(SAMPLE_TRENDS_RSS)
     monkeypatch.setattr(_m, "get_trends", fake_trends)
     r=client.get("/api/trends"); assert r.status_code==200
     assert len(r.json()["trends"])==2
+
+def test_v53_trends_endpoint_default_us_and_geo(monkeypatch):
+    seen=[]
+    async def fake_trends(client, geo="US"):
+        seen.append(geo); return _m.parse_trends(SAMPLE_TRENDS_RSS)
+    monkeypatch.setattr(_m, "get_trends", fake_trends)
+    r=client.get("/api/trends"); assert r.status_code==200
+    d=r.json(); assert d["geo"]=="US" and d["available"] is True and len(d["trends"])==2
+    r=client.get("/api/trends", params={"geo":"pk"}); assert r.status_code==200
+    assert r.json()["geo"]=="PK"  # lowercase input normalised
+    assert seen==["US","PK"]  # no param defaults to US; geo passed through
+
+def test_v53_trends_unknown_geo_400():
+    r=client.get("/api/trends", params={"geo":"XX"})
+    assert r.status_code==400 and "Unknown country" in r.json()["detail"]
+    assert client.get("/api/trends", params={"geo":"France"}).status_code==400
+
+def test_v53_trends_geo_reaches_upstream_url():
+    # Every allowed geo is sent to the Google Trends RSS as ?geo=<CODE>.
+    class Rec:
+        def __init__(self): self.calls=[]
+        async def get(self, url, **kw):
+            self.calls.append((url, kw.get("params") or {}))
+            return _Resp(200, text=SAMPLE_TRENDS_RSS)
+    for code in ["US","GB","PK","IN","AE","CA","AU"]:
+        _m._trends_cache.clear()
+        rec=Rec()
+        out=asyncio.run(_m.get_trends(rec, code))
+        assert len(out)==2
+        assert rec.calls and rec.calls[0][0]==_m.TRENDS_RSS_URL
+        assert rec.calls[0][1].get("geo")==code, (code, rec.calls)
+
+def test_v53_trends_cache_is_per_geo():
+    class Rec:
+        def __init__(self): self.calls=[]
+        async def get(self, url, **kw):
+            geo=(kw.get("params") or {}).get("geo")
+            self.calls.append(geo)
+            return _Resp(200, text=SAMPLE_TRENDS_RSS.replace("alpha topic", f"{geo} alpha"))
+    _m._trends_cache.clear()
+    rec=Rec()
+    pk1=asyncio.run(_m.get_trends(rec, "PK"))
+    pk2=asyncio.run(_m.get_trends(rec, "PK"))  # fresh cache hit: no 2nd fetch
+    assert rec.calls==["PK"]
+    assert pk1==pk2 and pk1[0]["title"]=="PK alpha"
+    in1=asyncio.run(_m.get_trends(rec, "IN"))  # another geo: its own entry
+    assert rec.calls==["PK","IN"]
+    assert in1[0]["title"]=="IN alpha" and in1!=pk1
+
+def test_v53_trends_upstream_failure_failsoft(monkeypatch):
+    # Upstream failure -> HTTP 200 {"trends": [], "available": false}, no 500.
+    class Boom:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def get(self, url, **kw): raise RuntimeError("network down")
+    _m._trends_cache.clear()
+    monkeypatch.setattr(_m, "_new_client", lambda: Boom())
+    r=client.get("/api/trends", params={"geo":"PK"})
+    assert r.status_code==200
+    d=r.json(); assert d["trends"]==[] and d["available"] is False and d["geo"]=="PK"
+    # get_trends itself never raises: exception and HTTP 500 both yield [].
+    _m._trends_cache.clear()
+    assert asyncio.run(_m.get_trends(Boom(), "AE"))==[]
+    assert asyncio.run(_m.get_trends(_StubClient(_Resp(500, text="err")), "AE"))==[]
 
 def test_v3_covered_match_positive_and_negative():
     hit=_m.covered_for("chatgpt vs claude vs gemini", SAMPLE_POSTS)
