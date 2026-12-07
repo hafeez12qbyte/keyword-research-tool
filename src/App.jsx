@@ -244,9 +244,9 @@ export default function App() {
       <thead><tr>
         <th className="selCol" title="Select up to 5 keywords to compare Google Trends interest">✓</th>
         <th onClick={() => toggleSort('keyword')}>Keyword ↕</th><th>Source</th><th>Type</th><th>Intent</th>
-        <th onClick={() => toggleSort('difficulty')}>Difficulty (est.) ↕</th>
-        <th onClick={() => toggleSort('opportunity_score')}>Opportunity ↕</th>
-        <th onClick={() => toggleSort('relevance_score')}>Relevance ↕</th><th>Cluster</th><th></th>
+        <th className="num" onClick={() => toggleSort('difficulty')}>Difficulty (est.) ↕</th>
+        <th className="num" onClick={() => toggleSort('opportunity_score')}>Opportunity ↕</th>
+        <th className="num" onClick={() => toggleSort('relevance_score')}>Relevance ↕</th><th>Cluster</th><th></th>
       </tr></thead>
       <tbody>{list.map(r => (
         <tr key={r.keyword}>
@@ -256,9 +256,9 @@ export default function App() {
           <td className="srcCell">{r.sources.join(', ')}</td>
           <td><span className="pill pillType">{r.type}</span></td>
           <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
-          <td><Bar value={r.difficulty} tone="barDiff" /></td>
-          <td><Bar value={r.opportunity_score} tone="barOpp" /></td>
-          <td>{r.relevance_score}</td><td>{r.cluster}</td>
+          <td className="num"><Bar value={r.difficulty} tone="barDiff" /></td>
+          <td className="num"><Bar value={r.opportunity_score} tone="barOpp" /></td>
+          <td className="num">{r.relevance_score}</td><td>{r.cluster}</td>
           <td className="actions">
             <button className="miniBtn" onClick={() => openSerp(r.keyword)} title="Live top-10 SERP analysis">SERP</button>
             <button className="saveBtn" onClick={() => toggleSave(r.keyword)}>{saved.includes(r.keyword) ? '★ Saved' : '☆ Save'}</button>
@@ -268,32 +268,42 @@ export default function App() {
   )
 
   const liveCount = sources.filter(s => s.live).length
+  const VIEW_TITLES = { research: 'Keyword Research', bulk: 'Bulk Analysis', rank: 'Rank Checker', gap: 'Content Gap', trending: 'Trending Now' }
+  const viewTitle = mode === 'research' && showSaved ? 'Saved Keywords' : (VIEW_TITLES[mode] || 'Keyword Research')
 
   return (
-    <div className="page">
-      <header>
-        <div className="masthead">
-          <div>
-            <h1>Keyword Research Tool</h1>
-            <p>Free keyword ideas for blogging — built for SoloBiz AI Tools.</p>
-            <p className="note">No fake volume — scores are estimates from free signals.</p>
-          </div>
-          <div className="headStats">
-            <div><strong>{sources.length ? `${liveCount}/${sources.length}` : '…'}</strong><span>Sources live</span></div>
-            <div><strong>{data ? data.stats.total : '—'}</strong><span>Last run keywords</span></div>
-            <div><strong>{saved.length}</strong><span>Saved</span></div>
+    <div className="shell">
+      <aside className="sidenav">
+        <div className="brand">
+          <div className="brandMark" aria-hidden="true">KR</div>
+          <div className="brandText">
+            <p className="brandName">Keyword Research</p>
+            <p className="brandSub">SoloBiz AI Tools</p>
           </div>
         </div>
-        {sources.length > 0 && <p className="sources">Sources: {sources.map(s => `${s.name}: ${s.live ? 'live ✓' : 'down ✗'}`).join(' · ')}</p>}
-      </header>
-
-      <section className="controlsCard">
-        <div className="tabs" role="tablist">
-          <button type="button" role="tab" aria-selected={mode === 'research'} className={mode === 'research' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('research')}>Research</button>
-          <button type="button" role="tab" aria-selected={mode === 'bulk'} className={mode === 'bulk' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('bulk')}>Bulk analysis</button>
-          <button type="button" role="tab" aria-selected={mode === 'rank'} className={mode === 'rank' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('rank')}>Rank Check</button>
-          <button type="button" role="tab" aria-selected={mode === 'gap'} className={mode === 'gap' ? 'tabBtn active' : 'tabBtn'} onClick={() => setMode('gap')}>Content Gap</button>
+        <p className="brandTag">Free keyword ideas for blogging — built for SoloBiz AI Tools.</p>
+        <p className="brandNote">No fake volume — scores are estimates from free signals.</p>
+        <nav className="sideNav" aria-label="Primary">
+          <p className="navLabel">Tools</p>
+          <button type="button" className={mode === 'research' && !showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && !showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(false) }}>Research</button>
+          <button type="button" className={mode === 'bulk' ? 'navItem active' : 'navItem'} aria-current={mode === 'bulk' ? 'page' : undefined} onClick={() => setMode('bulk')}>Bulk Analysis</button>
+          <button type="button" className={mode === 'rank' ? 'navItem active' : 'navItem'} aria-current={mode === 'rank' ? 'page' : undefined} onClick={() => setMode('rank')}>Rank Checker</button>
+          <button type="button" className={mode === 'gap' ? 'navItem active' : 'navItem'} aria-current={mode === 'gap' ? 'page' : undefined} onClick={() => setMode('gap')}>Content Gap</button>
+          <button type="button" className={mode === 'research' && showSaved ? 'navItem active' : 'navItem'} aria-current={mode === 'research' && showSaved ? 'page' : undefined} onClick={() => { setMode('research'); setShowSaved(true) }}>Saved Keywords <span className="navCount">{saved.length}</span></button>
+          <p className="navLabel">Discover</p>
+          <button type="button" className={mode === 'trending' ? 'navItem active' : 'navItem'} aria-current={mode === 'trending' ? 'page' : undefined} onClick={() => setMode('trending')}>Trending Now</button>
+        </nav>
+        <div className="sideFoot">
+          <p className="sideFootCount"><strong>{sources.length ? `${liveCount}/${sources.length}` : '…'}</strong><span>Sources live</span></p>
+          {sources.length > 0 && <p className="sideSources">Sources: {sources.map(s => `${s.name}: ${s.live ? 'live ✓' : 'down ✗'}`).join(' · ')}</p>}
         </div>
+      </aside>
+      <div className="main">
+        <div className="topbar">
+          <div className="topTitle">
+            <p className="crumb">Tools / Keyword Research</p>
+            <h2 className="viewTitle">{viewTitle}</h2>
+          </div>
         {mode === 'research' && (
           <form onSubmit={research} className="searchBar">
             <input value={seed} onChange={e => setSeed(e.target.value)} placeholder="Seed keyword, e.g. ai tools for freelancers" aria-label="Seed keyword" />
@@ -303,19 +313,6 @@ export default function App() {
             <label className="deepToggle"><input type="checkbox" checked={deep} onChange={e => setDeep(e.target.checked)} /> Deep expansion (A–Z, slower)</label>
             <button type="submit" disabled={loading}>{loading ? 'Researching…' : 'Research'}</button>
           </form>
-        )}
-        {mode === 'bulk' && (
-          <div className="bulkBox">
-            <textarea value={bulkText} onChange={e => setBulkText(e.target.value)} rows={7}
-              placeholder={'One keyword per line (max 50), e.g.\nai tools for freelancers\nbest free crm software\nchatgpt vs claude'} aria-label="Bulk keywords" />
-            <div className="bulkControls">
-              <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
-                {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
-              </select>
-              <span className="bulkHint">Light analysis: autocomplete variant counts + the usual estimate scores, per keyword.</span>
-              <button type="button" onClick={doBulk} disabled={bulkLoading}>{bulkLoading ? 'Analysing…' : 'Analyse keywords'}</button>
-            </div>
-          </div>
         )}
         {mode === 'rank' && (
           <form onSubmit={doRank} className="searchBar">
@@ -333,14 +330,30 @@ export default function App() {
             <button type="submit" disabled={gapLoading}>{gapLoading ? 'Comparing…' : 'Find gaps'}</button>
           </form>
         )}
-      </section>
+        </div>
+        <main className="content">
+        {mode === 'bulk' && (
+          <div className="bulkBox">
+            <textarea value={bulkText} onChange={e => setBulkText(e.target.value)} rows={7}
+              placeholder={'One keyword per line (max 50), e.g.\nai tools for freelancers\nbest free crm software\nchatgpt vs claude'} aria-label="Bulk keywords" />
+            <div className="bulkControls">
+              <select value={country} onChange={e => setCountry(e.target.value)} aria-label="Country" className="countrySel">
+                {COUNTRIES.map(([code, name]) => <option key={code} value={code}>{name}</option>)}
+              </select>
+              <span className="bulkHint">Light analysis: autocomplete variant counts + the usual estimate scores, per keyword.</span>
+              <button type="button" onClick={doBulk} disabled={bulkLoading}>{bulkLoading ? 'Analysing…' : 'Analyse keywords'}</button>
+            </div>
+          </div>
+        )}
 
-      {mode === 'research' && trends.length > 0 && <section className="trends">
+      {(mode === 'research' || mode === 'trending') && trends.length > 0 && <section className="trends">
         <h2>Trending in the US today</h2>
         <div className="trendList">{trends.map(t => (
           <button key={t.title} type="button" className="trend" onClick={() => trendClick(t)}>{t.title}{t.approx_traffic && <span> · {t.approx_traffic} searches</span>}</button>
         ))}</div>
       </section>}
+
+      {mode === 'trending' && trends.length === 0 && <p className="quietNote">Trending topics are unavailable right now — try the Research view instead.</p>}
 
       {error && <div className="error" role="alert">{error}</div>}
 
@@ -355,12 +368,15 @@ export default function App() {
       </section>}
 
       {mode === 'research' && data && <>
-        <section className="stats">
-          <div><strong>{data.stats.total}</strong><span>Total keywords</span></div>
-          <div><strong>{data.stats.questions}</strong><span>Questions</span></div>
-          <div><strong>{data.stats.avg_opportunity}</strong><span>Avg opportunity</span></div>
-          <div><strong>{data.stats.clusters}</strong><span>Clusters</span></div>
-          <div><strong>{saved.length}</strong><span>Saved</span></div>
+        <section className="metricGrid" aria-label="Run summary">
+          <div className="metricCard"><span>Total keywords</span><strong>{data.stats.total}</strong></div>
+          <div className="metricCard"><span>Questions</span><strong>{data.stats.questions}</strong></div>
+          <div className="metricCard"><span>Avg opportunity</span><strong>{data.stats.avg_opportunity}</strong></div>
+          <div className="metricCard"><span>Covered by blog</span><strong>{data.stats.covered ?? '—'}</strong></div>
+          <div className="metricCard"><span>Sources used</span><strong>{data.stats.sources_used ? data.stats.sources_used.length : '—'}</strong></div>
+          <div className="metricCard"><span>Clusters</span><strong>{data.stats.clusters}</strong></div>
+          <div className="metricCard"><span>Blog posts tracked</span><strong>{data.stats.own_posts_count ?? '—'}</strong></div>
+          <div className="metricCard"><span>Saved</span><strong>{saved.length}</strong></div>
         </section>
         {topOpps.length > 0 && <section className="topOpps">
           <h2>Top opportunities</h2>
@@ -473,23 +489,23 @@ export default function App() {
         <div className="tableWrap"><table>
           <thead><tr>
             <th onClick={() => toggleBulkSort('keyword')}>Keyword ↕</th>
-            <th onClick={() => toggleBulkSort('variant_count')}>Variants ↕</th>
-            <th onClick={() => toggleBulkSort('question_count')}>Questions ↕</th>
+            <th className="num" onClick={() => toggleBulkSort('variant_count')}>Variants ↕</th>
+            <th className="num" onClick={() => toggleBulkSort('question_count')}>Questions ↕</th>
             <th>Type</th><th>Intent</th>
-            <th onClick={() => toggleBulkSort('difficulty')}>Difficulty (est.) ↕</th>
-            <th onClick={() => toggleBulkSort('opportunity_score')}>Opportunity ↕</th>
-            <th onClick={() => toggleBulkSort('relevance_score')}>Relevance ↕</th><th>Cluster</th>
+            <th className="num" onClick={() => toggleBulkSort('difficulty')}>Difficulty (est.) ↕</th>
+            <th className="num" onClick={() => toggleBulkSort('opportunity_score')}>Opportunity ↕</th>
+            <th className="num" onClick={() => toggleBulkSort('relevance_score')}>Relevance ↕</th><th>Cluster</th>
           </tr></thead>
           <tbody>{bulkRows.map(r => (
             <tr key={r.keyword}>
               <td><span className="kwText">{r.keyword}</span>
                 {r.covered_by && <a className="covered" href={r.covered_by.url} target="_blank" rel="noreferrer" title={r.covered_by.title}>Covered</a>}</td>
-              <td>{r.variant_count}</td><td>{r.question_count}</td>
+              <td className="num">{r.variant_count}</td><td className="num">{r.question_count}</td>
               <td><span className="pill pillType">{r.type}</span></td>
               <td><span className={`pill pill-${r.intent.toLowerCase()}`}>{r.intent}</span></td>
-              <td><Bar value={r.difficulty} tone="barDiff" /></td>
-              <td><Bar value={r.opportunity_score} tone="barOpp" /></td>
-              <td>{r.relevance_score}</td><td>{r.cluster}</td>
+              <td className="num"><Bar value={r.difficulty} tone="barDiff" /></td>
+              <td className="num"><Bar value={r.opportunity_score} tone="barOpp" /></td>
+              <td className="num">{r.relevance_score}</td><td>{r.cluster}</td>
             </tr>))}
           </tbody></table></div>
       </>}
@@ -567,6 +583,8 @@ export default function App() {
         <p className="disclaimer">Estimates from free public signals — not measured volume/CPC. Difficulty &amp; opportunity are heuristic estimates for prioritising topics; SERP difficulty is computed from the live top 10 at click time.</p>
         <p className="disclaimer">Rank positions, content gaps and Wikipedia views are live public signals at check time — still not measured search volume/CPC.</p>
       </footer>
+    </main>
+    </div>
     </div>
   )
 }
